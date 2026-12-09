@@ -1,18 +1,17 @@
 name: Dependabot auto-merge
 
-# This workflow never checks out or executes pull-request code. The target
-# trigger supplies the write token needed to enroll a Dependabot PR in
-# repository-protected auto-merge.
+# The default-branch workflow only uses GitHub metadata and never executes
+# or downloads anything from the completed run.
 on: # zizmor: ignore[dangerous-triggers]
-  pull_request_target:
-    types: [opened, reopened, synchronize, ready_for_review]
+  workflow_run:
+    workflows: [Tests]
+    types: [completed]
 
 permissions: {}
 
 jobs:
   enable:
-    if: github.event.pull_request.user.login == 'dependabot[bot]'
     permissions:
       contents: write
-      pull-requests: write
-    uses: cgraf78/actions/.github/workflows/dependabot-automerge.yml@e9c539904ca43843e65f36b8b8d729db21007cd5
+      pull-requests: read
+    uses: cgraf78/actions/.github/workflows/dependabot-automerge.yml@e470913149f423b4a0211fac3e5cd2b1331d9b5f
