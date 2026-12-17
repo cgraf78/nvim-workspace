@@ -120,10 +120,16 @@ LUA
     NVIM_WORKSPACE_TEST_ROOT="$TEST_ROOT" NVIM_WORKSPACE_TEST_FIXTURE="$fixture" \
     NVIM_WORKSPACE_RECENT_FILE="${2:-}" \
     nvim --headless --noplugin -u NONE -i NONE --listen "$socket_root/s" \
-    -c "$run_fixture" -c 'qa!' >"$nvim_state/output" 2>&1 || status=$?
+    -c "$run_fixture" -c 'qa!' >"$nvim_state/output" 2>"$nvim_state/stderr" || status=$?
   if ((status != 0)); then
     tr -d '\r' <"$nvim_state/output" >&2
+    tr -d '\r' <"$nvim_state/stderr" >&2
     return "$status"
   fi
+  # Keep stderr off the captured result: Bash job control can warn
+  # "child setpgid ... Operation not permitted" on stderr when the editor
+  # execs before the parent sets its process group, and that warning is
+  # not snippet output. Surface it on the caller's stderr instead.
+  tr -d '\r' <"$nvim_state/stderr" >&2
   tr -d '\r' <"$nvim_state/output"
 )
