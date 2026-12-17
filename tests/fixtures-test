@@ -17,6 +17,18 @@ _lua_error() {
     "intentional fixture error" "$result"
 }
 
+_stderr_separation() {
+  local result
+  result=$(_nvim_lua '
+    io.stderr:write("intentional fixture stderr\n")
+    print("fixture stdout")
+  ' 2>"$scratch/stderr-separation.err")
+  _assert_eq "fixtures: snippet stderr stays out of the captured result" \
+    "fixture stdout" "$result"
+  _assert_contains "fixtures: snippet stderr is surfaced to the caller" \
+    "intentional fixture stderr" "$(cat "$scratch/stderr-separation.err")"
+}
+
 _runtime_socket() {
   local runtime_root=$1 caller_runtime="$scratch/caller-runtime" fixture_root socket
   mkdir -p "$caller_runtime" "$runtime_root" || _fail "fixtures: could not create the runtime trees"
@@ -154,6 +166,7 @@ SH
 
 status=0
 (_lua_error) || status=1
+(_stderr_separation) || status=1
 (_runtime_socket "$TEST_TMP_ROOT" standard) || status=1
 (_runtime_socket "$scratch/$(printf '%0110d' 0)" 'long path') || status=1
 (_quoted_checkout) || status=1
