@@ -62,7 +62,11 @@ function M.cwd_for_context()
   return ws.find_vcs_root(dir) or dir
 end
 
+-- Nil and "cancelled" if the file does not answer and the user pressed a key.
 function M.opts()
+  if not require("nvim_workspace.core.ready").wait_for_buffer() then
+    return nil, "cancelled"
+  end
   return M.opts_for_path(current_file()) or { cwd = M.cwd_for_context() }
 end
 
@@ -87,7 +91,8 @@ function M.open_with_snacks(snacks)
     vim.notify("nvim_workspace.lazygit requires Snacks.lazygit", vim.log.levels.ERROR)
     return nil
   end
-  return open(M.opts())
+  local opts = M.opts()
+  return opts and open(opts)
 end
 
 return M

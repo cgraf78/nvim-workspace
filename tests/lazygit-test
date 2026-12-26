@@ -4,6 +4,8 @@ set -eo pipefail
 
 # shellcheck source=tests/helpers.sh
 . "$(dirname "$0")/helpers.sh"
+# shellcheck source=tests/slow-mount.sh
+. "$(dirname "$0")/slow-mount.sh"
 
 echo "=== lazygit: workspace-aware options ==="
 
@@ -130,5 +132,36 @@ result=$(_nvim_lua "
 expected="$(printf 'opened\n%s|--repo-root %s' "$home" "$home")"
 _assert_eq "lazygit: optional Snacks launcher uses computed options" \
   "$expected" "$result"
+
+_slow_mount
+mkdir -p "$tmp/dead"
+touch "$tmp/dead/file"
+_set_fixture_paths tmp="$(_realpath "$tmp")"
+result=$(SLOW=$(_realpath "$tmp")/dead _nvim_lua "$SLOW_MOUNT_LUA"'
+  local workspace, lazygit = require("nvim_workspace"), require("nvim_workspace.lazygit")
+  local opened = 0
+  local snacks = { lazygit = function() opened = opened + 1 end }
+  vim.cmd.cd(SLOW)
+  vim.cmd.edit(fixture_paths.project .. "/src/main.lua")
+  looked = {}
+  print((workspace.current_file_repo_root():gsub(".*/", "")), (lazygit.opts().cwd:gsub(".*/", "")))
+  lazygit.open_with_snacks(snacks)
+  -- The user gives up on a file that does not answer.
+  local ready = require("nvim_workspace.core.ready")
+  local waited = {}
+  ready.wait_for = function(paths)
+    waited[#waited + 1] = paths[1]:gsub(".*/", "")
+    return nil
+  end
+  print(workspace.current_file_repo_root())
+  print(lazygit.opts())
+  lazygit.open_with_snacks(snacks)
+  vim.cmd.edit("new")
+  vim.bo.buftype = "nofile"
+  lazygit.opts()
+  print(opened, table.concat(waited, " "), "looked: " .. table.concat(looked, " "))
+')
+_assert_eq "lazygit: these keys wait for the file alone, and open nothing when the user gives up" \
+  "$(printf 'project project\nnil cancelled\nnil cancelled\n1 main.lua main.lua main.lua dead looked: ')" "$result"
 
 echo ""

@@ -4,6 +4,8 @@ set -eo pipefail
 
 # shellcheck source=tests/helpers.sh
 . "$(dirname "$0")/helpers.sh"
+# shellcheck source=tests/slow-mount.sh
+. "$(dirname "$0")/slow-mount.sh"
 
 if [[ "$(nvim --headless -u NONE -i NONE -c 'lua io.stdout:write(type(vim.system))' -c 'qa!' 2>/dev/null)" != "function" ]]; then
   echo "skip: recent files need Neovim 0.10"
@@ -12,10 +14,7 @@ fi
 
 # Helpers for the snippets below.
 #
-# `settle(watch)` waits for all answers. `SLOW` is a folder on a mount that does not
-# answer: the helper process gets nothing about files in it until `open_gate()`, and
-# any look at them from the editor itself is recorded in
-# `looked`, whichever function does it.
+# `settle(watch)` waits for all answers. See `slow-mount.sh` for `SLOW` and `looked`.
 # shellcheck disable=SC2016 # Lua
 prelude='
 -- Not through HOME of the shell: the `nvim` on PATH can be a launcher that needs it.
@@ -36,67 +35,13 @@ local function names(watch)
   end
   return table.concat(tails, ",")
 end
-local looked = {}
-local SLOW = vim.env.SLOW
-local function open_gate()
-  assert(vim.uv.fs_open(vim.env.SLOW_GATE, "r+", 0))
-end
-if SLOW then
-  local checker = require("nvim_workspace.core.checker")
-  local command = checker.command()
-  table.insert(command, 2, "--cmd")
-  table.insert(command, 3, "luafile " .. vim.env.SLOW_WORKER)
-  checker.command = function()
-    return vim.deepcopy(command)
-  end
-  local function watch_calls(from, calls)
-    for _, call in ipairs(calls) do
-      local original = from[call]
-      from[call] = function(path, ...)
-        if type(path) == "string" and path:find(SLOW, 1, true) then
-          looked[#looked + 1] = call
-        end
-        return original(path, ...)
-      end
-    end
-  end
-  watch_calls(require("nvim_workspace.core.uv"), {
-    "fs_stat", "fs_lstat", "fs_realpath", "fs_access", "fs_open", "fs_scandir", "fs_readlink",
-  })
-  watch_calls(vim.fn, {
-    "expand", "fnamemodify", "filereadable", "isdirectory", "resolve", "glob", "getftype", "readfile",
-  })
-end
 '
 
 _recent_lua() {
-  _nvim_lua "$prelude$1" "${2:-}"
+  _nvim_lua "$SLOW_MOUNT_LUA$prelude$1" "${2:-}"
 }
 
-slow_dir=$(_realpath "$(_tmpdir)")
-export SLOW_WORKER="$slow_dir/worker.lua" SLOW_GATE="$slow_dir/gate"
-# With io_uring, which some versions of libuv use, opening the pipe below never waits.
-export UV_USE_IO_URING=0
-# A pipe that nobody writes to holds each look at such a file, and a thread with it,
-# as a dead mount does.
-mkfifo "$SLOW_GATE"
-cat >"$SLOW_WORKER" <<'LUA'
-local uv, slow, gate = vim.uv, vim.env.SLOW, vim.env.SLOW_GATE
-local fs_open = uv.fs_open
-for _, call in ipairs({ "fs_stat", "fs_realpath", "fs_open" }) do
-  local original = uv[call]
-  uv[call] = function(path, ...)
-    local arguments = { path, ... }
-    if not (type(path) == "string" and path:find(slow, 1, true)) then
-      return original(path, ...)
-    end
-    fs_open(gate, "r", 0, function(_, fd)
-      uv.fs_close(fd)
-      original(unpack(arguments))
-    end)
-  end
-end
-LUA
+_slow_mount
 
 echo "=== recent: order ==="
 
@@ -249,7 +194,7 @@ _assert_eq "place: several links to one folder give the same name every time" "t
 
 # What the helper does with an answer comes late, as on a busy machine, while more
 # questions arrive.
-cat >"$slow_dir/late.lua" <<'LUA'
+cat >"$SLOW_DIR/late.lua" <<'LUA'
 local schedule = vim.schedule
 vim.schedule = function(work)
   -- Some builds of LuaJIT name the main thread too, and say so.
@@ -261,7 +206,7 @@ vim.schedule = function(work)
   end
 end
 LUA
-result=$(TEST_HOME=$place/home LATE=$slow_dir/late.lua _recent_lua '
+result=$(TEST_HOME=$place/home LATE=$SLOW_DIR/late.lua _recent_lua '
   local checker = require("nvim_workspace.core.checker")
   local command = checker.command()
   table.insert(command, 2, "--cmd")

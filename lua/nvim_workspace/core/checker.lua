@@ -98,7 +98,9 @@ function M.start()
   end
 
   local command = M.command()
-  process = uv.spawn(command[1], {
+  -- Before 0.9, `-l` starts an ordinary editor, which would never answer.
+  local spawn = vim.fn.has("nvim-0.9") == 1 and uv.spawn or function() end
+  process = spawn(command[1], {
     args = vim.list_slice(command, 2),
     env = environment(),
     stdio = { stdin, stdout, nil },

@@ -61,7 +61,11 @@ function M.repo_root(start)
   return require("nvim_workspace.core.workspace").repo_root(start)
 end
 
+-- Nil and "cancelled" if the file does not answer and the user pressed a key.
 function M.current_file_repo_root()
+  if not require("nvim_workspace.core.ready").wait_for_buffer() then
+    return nil, "cancelled"
+  end
   local workspace = require("nvim_workspace.core.workspace")
   local dir = workspace.current_file_dir()
   if not dir then

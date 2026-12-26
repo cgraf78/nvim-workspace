@@ -172,4 +172,30 @@ expected="$(printf 'true\n{.bashrc,.bash_profile,.profile,.zshenv,.zprofile,.zsh
 _assert_eq "shell: before_init configures bashls with bounded glob policy" \
   "$expected" "$result"
 
+result=$(_nvim_lua '
+  local shell = require("nvim_workspace.shell")
+  local ready = require("nvim_workspace.core.ready")
+  local callback
+  ready.ask = function(_, given) callback = given end
+  local calls, looked = 0, 0
+  local root_for = shell.root_for
+  shell.root_for = function(...) looked = looked + 1 return root_for(...) end
+  vim.cmd.edit(fixture_paths.home .. "/.bashrc")
+  local name = vim.api.nvim_buf_get_name(0)
+  local function start() shell.root_dir(0, function() calls = calls + 1 end) end
+  start()
+  callback({})
+  print(calls, looked)
+  start()
+  callback({ [name] = true })
+  print(calls, looked)
+  local buffer = vim.api.nvim_get_current_buf()
+  shell.root_dir(buffer, function() calls = calls + 1 end)
+  vim.cmd("bwipeout!")
+  callback({ [name] = true })
+  print(calls)
+')
+_assert_eq "shell: root_dir looks only at a file that answers, and answers only for a buffer that is there" \
+  "$(printf '0 0\n1 1\n1')" "$result"
+
 echo ""

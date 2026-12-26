@@ -5,6 +5,13 @@ local vcs_markers = { ".git", ".hg", ".jj", ".svn" }
 local group_name = "nvim_workspace_session"
 local started_with_stdin = false
 local save_timer = nil
+-- Stops the save that is waiting for answers.
+local stop_saving = nil
+-- How long a save waits for files that do not answer. Quitting waits only that long after
+-- the last answer, and a bit longer for the first one, when the machine is busy.
+local save_limit_ms = 2000
+local exit_limit_ms = 250
+local exit_first_ms = 1000
 local setup_generation = 0
 
 local function enabled()
@@ -26,18 +33,33 @@ end
 -- Sessions can keep buffers for files that have since been deleted. Prune those
 -- before the rest of startup code sees them so pickers, bufferline, and filetype
 -- refreshes do not resurrect dead paths from an old mksession file.
-function M.delete_missing_buffers()
+-- With `answered`, only the files in it are looked at.
+function M.delete_missing_buffers(answered)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     local name = vim.api.nvim_buf_get_name(buf)
     if
       vim.bo[buf].buftype == ""
       and name ~= ""
       and not name:match("^%w[%w+.-]*://")
+      -- Nobody could type before the look without `answered`.
+      and (not answered or answered[name] and not vim.bo[buf].modified)
       and not uv.fs_stat(name)
     then
       vim.api.nvim_buf_delete(buf, { force = true })
     end
   end
+end
+
+-- The files of the open buffers.
+local function open_files()
+  local names = {}
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    local name = vim.bo[buf].buftype == "" and vim.api.nvim_buf_get_name(buf) or ""
+    if name ~= "" and not name:match("^%w[%w+.-]*://") then
+      names[#names + 1] = name
+    end
+  end
+  return names
 end
 
 -- Session sourcing restores the file window, cursor, folds, and topline before
@@ -88,8 +110,8 @@ end
 
 -- Persistence names sessions by Neovim's launch cwd. Save aliases for file
 -- roots too so launching from HOME, a project, or an explorer-focused exit all
--- restore the same current work.
-local function file_session_roots()
+-- restore the same current work. With `answered`, only the files in it are looked at.
+local function file_session_roots(answered)
   local ws = workspace()
   local cwd = ws.normalize(vim.fn.getcwd())
   local default_root = ws.default_root()
@@ -122,50 +144,64 @@ local function file_session_roots()
     return nil
   end
 
-  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
-    if vim.bo[buf].buftype == "" then
-      local name = vim.api.nvim_buf_get_name(buf)
-      if name ~= "" and not name:match("^%w[%w+.-]*://") then
-        local dir = ws.normalize(vim.fs.dirname(name))
-        local root = covered_root(dir) or ws.find_repo_root(dir)
-        if root then
-          add(root)
-        elseif cwd == default_root or not ws.contains(cwd, dir) then
-          -- A project-launched editor saving src/file.lua should not mint a
-          -- stale-prone src/ session, but a HOME-launched editor still benefits
-          -- from a narrower alias for standalone work outside a VCS root.
-          add(dir)
-        end
-
-        -- Keep the broad HOME session fresh for files under HOME, otherwise a
-        -- later plain `nvim` from HOME can restore an older session.
-        if path_contains(default_root, name) or ws.contains(default_root, name) then
-          add(default_root)
-        end
+  for _, name in ipairs(open_files()) do
+    local known = not answered or answered[name]
+    if known then
+      local dir = ws.normalize(vim.fs.dirname(name))
+      local root = covered_root(dir) or ws.find_repo_root(dir)
+      if answered and ws.root_unknown() and not root then
+        -- A session of its own could take the place of the right one.
+        known = false
+      elseif root then
+        add(root)
+      elseif cwd == default_root or not ws.contains(cwd, dir) then
+        -- A project-launched editor saving src/file.lua should not mint a
+        -- stale-prone src/ session, but a HOME-launched editor still benefits
+        -- from a narrower alias for standalone work outside a VCS root.
+        add(dir)
       end
+    end
+
+    -- Keep the broad HOME session fresh for files under HOME, otherwise a
+    -- later plain `nvim` from HOME can restore an older session.
+    if path_contains(default_root, name) or known and ws.contains(default_root, name) then
+      add(default_root)
     end
   end
 
   return roots
 end
 
-function M.save_alias_sessions(persistence_plugin)
-  local roots = file_session_roots()
+-- The plugin names and writes a session by the current directory, so go to each root.
+-- Nobody else needs to hear of that: the directory is the same afterwards.
+local function save_in(roots, persistence_plugin)
   if #roots == 0 then
     return
   end
 
-  local cwd = vim.fn.getcwd()
+  local function go(command, dir)
+    vim.cmd("noautocmd " .. command .. " " .. vim.fn.fnameescape(dir))
+  end
+  -- `:cd` ends a directory that only this window or tab has.
+  local cwd, global = vim.fn.getcwd(), vim.fn.getcwd(-1, -1)
+  local own = vim.fn.haslocaldir() == 1 and "lcd" or vim.fn.haslocaldir(-1) == 1 and "tcd"
   local ok, err = pcall(function()
     for _, root in ipairs(roots) do
-      vim.cmd("cd " .. vim.fn.fnameescape(root))
+      go("cd", root)
       persistence_plugin.save()
     end
   end)
-  vim.cmd("cd " .. vim.fn.fnameescape(cwd))
+  go("cd", global)
+  if own then
+    go(own, cwd)
+  end
   if not ok then
     assert(ok, err)
   end
+end
+
+function M.save_alias_sessions(persistence_plugin)
+  save_in(file_session_roots(), persistence_plugin)
 end
 
 function M.load()
@@ -186,8 +222,15 @@ function M.load_current(persistence_plugin)
   vim.cmd("%argdelete")
 
   vim.schedule(function()
-    M.delete_missing_buffers()
     M.refresh_current_filetype()
+    -- There can be many, also on a mount that sleeps, and nobody waits for them.
+    require("nvim_workspace.core.ready").ask(open_files(), function(answered)
+      local current = vim.api.nvim_get_current_buf()
+      M.delete_missing_buffers(answered)
+      if vim.api.nvim_get_current_buf() ~= current then
+        M.refresh_current_filetype()
+      end
+    end, save_limit_ms)
   end)
 end
 
@@ -201,6 +244,107 @@ end
 function M.save_current(persistence_plugin)
   persistence_plugin.save()
   M.save_alias_sessions(persistence_plugin)
+end
+
+-- The files and folders that saving looks at. The first two it also goes to.
+local function files_to_save()
+  local paths = { vim.fn.getcwd(), vim.fn.getcwd(-1, -1), workspace().default_root() }
+  return vim.list_extend(paths, open_files()), paths[1], paths[2]
+end
+
+local function stop_save()
+  if stop_saving then
+    stop_saving()
+    stop_saving = nil
+  end
+end
+
+-- Save like M.save(), but let the editor go on while files and programs take their time.
+-- What does not answer has no session of its own.
+local function save_later()
+  local persistence_plugin = plugin()
+  if not persistence_plugin then
+    return
+  end
+
+  stop_save()
+  local paths, cwd, global = files_to_save()
+  stop_saving = require("nvim_workspace.core.ready").ask(paths, function(answered)
+    stop_saving = nil
+    if vim.fn.getcwd() ~= cwd or vim.fn.getcwd(-1, -1) ~= global then
+      save_later()
+      return
+    end
+    -- `:mksession` goes to the current directory.
+    if not answered[cwd] then
+      return
+    end
+    persistence_plugin.save()
+    if not answered[global] then
+      return
+    end
+    local finished = false
+    local stop = workspace().in_background(function()
+      return file_session_roots(answered)
+    end, function(roots)
+      finished, stop_saving = true, nil
+      if vim.fn.getcwd() == cwd and vim.fn.getcwd(-1, -1) == global then
+        save_in(roots, persistence_plugin)
+      end
+    end)
+    if not finished then
+      stop_saving = stop
+    end
+  end, save_limit_ms)
+end
+
+-- Save like M.save(), but a file or a program that does not answer must not keep the
+-- editor open.
+local function save_at_exit()
+  local persistence_plugin = plugin()
+  stop_save()
+  if not persistence_plugin then
+    return
+  end
+
+  local paths, cwd, global = files_to_save()
+  local done = false
+  local stop, answered = require("nvim_workspace.core.ready").ask(paths, function()
+    done = true
+  end, save_limit_ms)
+  vim.wait(exit_first_ms, function()
+    return done or next(answered) ~= nil
+  end, 1)
+  local count
+  repeat
+    count = vim.tbl_count(answered)
+    vim.wait(exit_limit_ms, function()
+      return done
+    end, 1)
+  until done or vim.tbl_count(answered) == count
+  stop()
+  if not answered[cwd] then
+    return
+  end
+  persistence_plugin.save()
+  if not answered[global] then
+    return
+  end
+
+  local roots
+  local stop_roots, hurry = workspace().in_background(function()
+    return file_session_roots(answered)
+  end, function(found)
+    roots = found
+  end)
+  if not roots then
+    vim.wait(exit_limit_ms, function()
+      return roots ~= nil
+    end, 1)
+    hurry()
+  end
+  stop_roots()
+  save_in(roots or {}, persistence_plugin)
 end
 
 function M.setup(opts)
@@ -250,7 +394,7 @@ function M.setup(opts)
           if generation ~= setup_generation then
             return
           end
-          M.save()
+          save_later()
         end)
       )
     end,
@@ -263,7 +407,7 @@ function M.setup(opts)
         save_timer:stop()
         save_timer:close()
       end
-      M.save()
+      save_at_exit()
     end,
   })
 end

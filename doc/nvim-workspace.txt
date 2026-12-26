@@ -66,6 +66,12 @@ workspace.home_workspace_detector ~
   separate work tree. Generic nvim-workspace behavior does not assume any
   dotfiles layout.
 
+  Both detectors can take their time without stopping the editor when `opts`
+  has a function `callback`: start a program, return true, and call
+  `opts.callback(root)` once, with nil if there is none. An answer after two
+  seconds, or a shorter time at exit, counts only for the next time. Without
+  `opts.callback`, return the root.
+
 lazygit.opts_for_path ~
   Optional function called as `fn(path, ctx)`. Return LazyGit opts for special
   repositories, or nil for normal repo behavior. `ctx.default_root` is the broad
@@ -195,6 +201,7 @@ current_file_repo_root() ~
   Return the detected repo root for the current real file buffer. Return nil for
   special buffers and for files that are not inside a detected repo/workspace.
   Unlike `repo_root()`, this function does not fall back to the file directory.
+  Returns nil and "cancelled" if the file does not answer and a key was pressed.
 
                                                         *nvim_workspace.repo_root()*
 repo_root({start}) ~
@@ -317,7 +324,8 @@ Use `require("nvim_workspace.lazygit")` for optional LazyGit integration.
 
 opts() ~
   Return LazyGit options for the current buffer. Host-configured special repo
-  callbacks can provide explicit args; other files get a normal cwd.
+  callbacks can provide explicit args; other files get a normal cwd. Returns nil
+  and "cancelled" if the file does not answer and a key was pressed.
 
 opts_for_path({path}) ~
   Return host-configured LazyGit options for {path}, or nil when the path should
@@ -393,6 +401,10 @@ follow() ~
   shell-symbol lookup when the language server has no target. Use bracket syntax
   because `goto` is a Lua keyword in newer parsers.
 
+  Any key ends a search that takes long, and does nothing else. A repository that
+  `large_root_detector` calls large is not searched: the registered grep sources
+  are asked for the definition of a shell function.
+
 goto_mouse({pos}) ~
   Move to a clicked buffer position and then run `follow()`. This is intended for
   Lua mouse mappings where Neovim has not already moved the cursor.
@@ -411,7 +423,8 @@ goto_file_at_cursor({bufnr}) ~
 
 shell_locations({symbol}, {bufnr}) ~
   Return shell function-definition matches for {symbol} using the configured
-  shell workspace policy and `rg --json`.
+  shell workspace policy and `rg --json`. The editor waits for it. Finds nothing
+  in a repository that is too large to search.
 
 shell_location({symbol}, {bufnr}) ~
   Return one preferred shell match, or nil plus a reason. The resolver prefers

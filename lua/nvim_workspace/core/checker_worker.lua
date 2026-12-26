@@ -106,7 +106,7 @@ local function check(path)
   running = running - 1
   running_in[folder] = running_in[folder] - 1
   start_checks()
-  return stat ~= nil
+  return stat
 end
 
 local output = assert(uv.new_pipe())
@@ -190,7 +190,7 @@ function answer_to.path(request)
   local path = request.path
   -- First, and also when the answer does not matter: the rules below touch the
   -- file on the main thread, which is quick once somebody has asked for it.
-  request.exists = check(path)
+  request.exists = check(path) ~= nil
   if path:sub(1, #home + 1) == home .. "/" then
     files.fs_stat(request.root)
     send(request, { exists = request.exists, visible = name_in_picker(request) })
@@ -203,6 +203,95 @@ function answer_to.path(request)
     follow_links()
   end
   name_outside(request)
+end
+
+-- Folders whose repository markers have been looked at, or those who wait for that.
+local marked = {}
+
+-- Look at the markers in `dir`, all at once and only once, and then call `done`.
+local function look_for_markers(dir, done)
+  if marked[dir] == true then
+    done()
+    return
+  end
+  if marked[dir] then
+    table.insert(marked[dir], done)
+    return
+  end
+  marked[dir] = { done }
+  local open = #workspace.vcs_markers
+  for _, marker in ipairs(workspace.vcs_markers) do
+    spawn(function()
+      files.fs_stat(dir .. "/" .. marker)
+      open = open - 1
+      if open == 0 then
+        local waiting = marked[dir]
+        marked[dir] = true
+        for _, call in ipairs(waiting) do
+          call()
+        end
+      end
+    end)
+  end
+end
+
+--- Look at a file and at what root detection looks at: the markers of repositories in
+--- the folders above it. For `ready.lua`; the answer says only that all is known now.
+function answer_to.touch(request)
+  -- First the file alone: on a dead mount nothing else may take up threads.
+  local stat = check(request.path)
+  local dir = stat and stat.type == "directory" and request.path or vim.fs.dirname(request.path)
+  local open = 1
+  local function one_done()
+    open = open - 1
+    if open == 0 then
+      send(request, {})
+    end
+  end
+  repeat
+    open = open + 1
+    look_for_markers(dir, one_done)
+    local parent = vim.fs.dirname(dir)
+    local top = parent == dir
+    dir = parent
+  until top
+  files.fs_realpath(request.path)
+  one_done()
+end
+
+--- Where the links in HOME lead, in the order of the folder. The last answer has all.
+function answer_to.links(request)
+  local entries, open = {}, 0
+  for name in vim.fs.dir(home) do
+    entries[#entries + 1] = { name = name }
+  end
+  local function answer()
+    local found = vim.tbl_filter(function(entry)
+      return entry.real and entry.real ~= home .. "/" .. entry.name
+    end, entries)
+    send(request, { links = found, more = open > 0 or nil })
+  end
+  open = #entries
+  local healthy = false
+  for _, entry in ipairs(entries) do
+    spawn(function()
+      entry.real = files.fs_realpath(home .. "/" .. entry.name)
+      open = open - 1
+      if open == 0 or healthy then
+        answer()
+      end
+    end)
+  end
+  -- What is known soon, for the case that one of them never answers.
+  uv.new_timer():start(30, 0, function()
+    healthy = true
+    if open > 0 then
+      answer()
+    end
+  end)
+  if open == 0 then
+    answer()
+  end
 end
 
 --- Read a file, so that the editor finds it in memory.

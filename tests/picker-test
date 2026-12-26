@@ -1338,3 +1338,33 @@ if [[ "$nvim_system" == "function" ]]; then
 else
   echo "skip: root rg runtime integration requires Neovim 0.10+"
 fi
+
+result=$(_nvim_lua '
+  local answer
+  package.loaded["telescope.actions"] = { close = function() print("closed") end }
+  package.loaded["nvim_workspace.core.ready"] = {
+    wait_for = function(paths) print("wait " .. paths[1]) return answer end,
+  }
+  package.loaded["nvim_workspace.core.workspace"] = {
+    normalize = function(path) return path end,
+    later_buffer_dir = function() return function() print("look") return "/repo/src" end, { "/repo/src/file" } end,
+    repo_root = function() return "/repo" end,
+    default_root = function() return "/home/me" end,
+  }
+  package.loaded["nvim_workspace.picker.scope"] = nil
+  local scope = require("nvim_workspace.picker.scope")
+  scope.prompt_for_root = function(root) print("ask " .. root) end
+  local keys = {}
+  scope.attach_picker_mappings(0, function(_, lhs, rhs) keys[lhs] = rhs end, {
+    open = function(root) print("open " .. root) end,
+  })
+  for _, given in ipairs({ false, {} }) do
+    answer = given or nil
+    keys["<C-w>"]()
+    keys["<C-d>"]()
+    vim.wait(20)
+  end
+')
+expected="$(printf 'wait /repo/src/file\nwait /repo/src/file\nwait /repo/src/file\nlook\nclosed\nwait /repo/src/file\nclosed\nopen /repo\nlook\nask /repo/src')"
+_assert_eq "picker keys: they wait for the file, and leave the picker open when the user gives up" \
+  "$expected" "$result"

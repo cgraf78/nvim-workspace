@@ -6,6 +6,7 @@ tests/fixtures-test
 tests/api-test
 tests/examples-test
 tests/recent-test
+tests/ready-test
 tests/workspace-test
 tests/picker-test
 tests/session-test

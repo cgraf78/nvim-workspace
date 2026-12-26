@@ -20,6 +20,9 @@ end
 
 local home = strip_trailing_slash(vim.fn.fnamemodify(vim.env.HOME or "~", ":p"))
 local home_aliases
+-- When to look at the links in HOME again, because one of them had not answered.
+local home_aliases_expire
+M.vcs_markers = vcs_markers
 
 -- Expand user/env syntax and produce an absolute path without resolving
 -- symlinks. Use canonical() when realpath comparison is needed instead.
@@ -76,8 +79,10 @@ end
 
 -- Set the aliases from the entries of HOME, each with where it leads. A caller that
 -- finds out by itself keeps the scan above from happening. The order of the entries
--- decides between two links to the same place.
-function M.set_home_aliases(entries)
+-- decides between two links to the same place. `complete` is false if some of them had
+-- not answered.
+function M.set_home_aliases(entries, complete)
+  home_aliases_expire = complete == false and uv.now() + 60 * 1000 or nil
   home_aliases = {}
   for _, entry in ipairs(entries) do
     local visible = home .. "/" .. entry.name
@@ -92,6 +97,11 @@ function M.set_home_aliases(entries)
   table.sort(home_aliases, function(a, b)
     return #a.canonical > #b.canonical
   end)
+end
+
+--- Whether somebody who can look at the links in HOME in the background should do so.
+function M.home_links_wanted()
+  return not home_aliases or home_aliases_expire ~= nil and uv.now() > home_aliases_expire
 end
 
 -- A new file has no realpath, but its existing parent can still be a symlink.
@@ -191,13 +201,13 @@ function M.current_buffer_dir()
   return M.later_buffer_dir()()
 end
 
--- Return a function for the current_buffer_dir() of this moment. Its file can be on
--- a slow mount, so ask only when somebody needs the answer.
+-- Return a function for the current_buffer_dir() of this moment, and the paths that it
+-- looks at. They can be on a slow mount, so ask only when somebody needs the answer.
 function M.later_buffer_dir()
   local name, cwd = current_file_name(), uv.cwd()
   return function()
     return name and file_dir(name) or M.normalize(home_visible_path(cwd or home))
-  end
+  end, { name or cwd }
 end
 
 -- True when path is under root, accepting either visible or canonical forms.
@@ -325,6 +335,99 @@ local function configured_workspace()
   return require("nvim_workspace.config").get().workspace or {}
 end
 
+-- Work that `in_background()` runs, by coroutine.
+local background = setmetatable({}, { __mode = "k" })
+-- What each detector last said about a directory. Only for when there is no time to ask.
+local last_answers = {}
+local detector_limit_ms = 2000
+
+-- Pause this coroutine until the detector has called back, or time is up.
+local function await_detector(work, detector, start, opts)
+  local key = (opts.kind or "") .. "\0" .. start
+  local paused, answered, answer = false, false, nil
+  local function reply(root)
+    if answered then
+      return
+    end
+    answered, answer = true, root
+    if paused then
+      work.go()
+    end
+  end
+  local called = false
+  opts.callback = function(root)
+    -- Only the first answer counts. One that is too late is still good for the next time.
+    if called then
+      return
+    end
+    called = true
+    vim.schedule(function()
+      last_answers[key] = type(root) == "string" and root or false
+      reply(root)
+    end)
+  end
+
+  local ok, root = pcall(detector, start, opts)
+  if not ok or root ~= true then
+    return ok, root
+  end
+  work.give_up = function()
+    if not answered then
+      work.unknown = work.unknown or last_answers[key] == nil
+      reply(last_answers[key])
+    end
+  end
+  if work.hurried then
+    work.give_up()
+  else
+    vim.defer_fn(work.give_up, detector_limit_ms)
+    paused = true
+    coroutine.yield()
+  end
+  work.give_up = nil
+  return true, answer
+end
+
+--- Run `work()`, and `finish(result)` after it. While a detector of the host takes its
+--- time, the editor goes on. A detector can do that if it finds `opts.callback`: it
+--- returns true and calls that later. Returns `stop()`, after which nothing runs any
+--- more, and `hurry()`, which takes the last known answers instead of waiting.
+function M.in_background(work, finish)
+  local state = {}
+  local thread = coroutine.create(work)
+  background[thread] = state
+  function state.go()
+    if state.stopped then
+      return
+    end
+    local ok, result = coroutine.resume(thread)
+    assert(ok, result)
+    if coroutine.status(thread) == "dead" then
+      finish(result)
+    end
+  end
+  state.go()
+  return function()
+    state.stopped = true
+  end, function()
+    state.hurried = true
+    if state.give_up then
+      state.give_up()
+    end
+  end
+end
+
+--- Whether the last root found in `in_background()` is missing only because a detector
+--- took too long, and had not said anything about that directory before.
+function M.root_unknown()
+  local work = background[coroutine.running()]
+  local unknown = work ~= nil and work.unknown == true
+  if work then
+    work.unknown = nil
+  end
+  return unknown
+end
+
 local function call_detector(detector, start, opts)
   if type(detector) ~= "function" then
     return nil
@@ -333,7 +436,14 @@ local function call_detector(detector, start, opts)
   -- Host detectors are optional acceleration/customization hooks. A bad return
   -- value or transient error should not make editor navigation fail; callers can
   -- still fall back to marker roots or the local directory.
-  local ok, root = pcall(detector, start, opts or {})
+  local thread = coroutine.running()
+  local work = thread and background[thread]
+  local ok, root
+  if work then
+    ok, root = await_detector(work, detector, start, opts or {})
+  else
+    ok, root = pcall(detector, start, opts or {})
+  end
   if not ok or type(root) ~= "string" or root == "" then
     return nil
   end
