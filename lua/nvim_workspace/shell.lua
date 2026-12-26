@@ -271,7 +271,20 @@ function M.root_dir(bufnr, on_dir)
   if name == "" or name:match("^%w[%w+.-]*://") then
     return
   end
-  on_dir(M.root_for(name))
+  -- The server can start a moment later. The user does not wait for it.
+  require("nvim_workspace.core.ready").ask({ name }, function(answered)
+    -- A dead mount: looking at the file from here would stop the editor after all.
+    if not answered[name] then
+      return
+    end
+    workspace().in_background(function()
+      return M.root_for(name)
+    end, function(root)
+      if vim.api.nvim_buf_is_valid(bufnr) then
+        on_dir(root)
+      end
+    end)
+  end)
 end
 
 function M.glob_for(root)

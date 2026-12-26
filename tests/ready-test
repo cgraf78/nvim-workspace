@@ -1,0 +1,241 @@
+#!/usr/bin/env bash
+
+set -eo pipefail
+
+# shellcheck source=tests/helpers.sh
+. "$(dirname "$0")/helpers.sh"
+# shellcheck source=tests/slow-mount.sh
+. "$(dirname "$0")/slow-mount.sh"
+
+if [[ "$(nvim --headless -u NONE -i NONE -c 'lua io.stdout:write(type(vim.system))' -c 'qa!' 2>/dev/null)" != "function" ]]; then
+  echo "skip: needs Neovim 0.10"
+  exit 0
+fi
+
+# shellcheck disable=SC2016 # Lua
+prelude='
+vim.env.HOME = vim.env.TEST_HOME
+local ready = require("nvim_workspace.core.ready")
+local workspace = require("nvim_workspace.core.workspace")
+local home = workspace.default_root()
+local function ask(paths, limit, optional)
+  local result
+  ready.ask(paths, function(answered) result = answered end, limit, optional)
+  -- Sooner than the limit of the module.
+  assert(vim.wait(10000, function() return result end, 5), "no callback")
+  local names = {}
+  for path in pairs(result) do
+    names[#names + 1] = path:match("[^/]*$")
+  end
+  table.sort(names)
+  return table.concat(names, ",")
+end
+'
+_ready_lua() {
+  _nvim_lua "$SLOW_MOUNT_LUA$prelude$1"
+}
+
+_slow_mount
+top=$(_realpath "$(_tmpdir)")
+mkdir -p "$top/home/repo/.git" "$top/home/repo/src" "$top/home/mount" "$top/disk/project"
+touch "$top/home/repo/src/file" "$top/home/mount/file" "$top/disk/project/file"
+ln -s "$top/disk/project" "$top/home/project"
+_set_fixture_paths top="$top"
+
+echo "=== ready: what has answered ==="
+
+result=$(TEST_HOME=$top/home _ready_lua '
+  print(ask({ home .. "/repo/src/file", home .. "/repo", home .. "/gone/deep/file", "relative", "" }))
+  -- The links in HOME are known now, without a look from here.
+  local realpath = require("nvim_workspace.core.uv").fs_realpath
+  local scanned = 0
+  require("nvim_workspace.core.uv").fs_realpath = function(path)
+    scanned = scanned + (path == home .. "/repo" and 1 or 0)
+    return realpath(path)
+  end
+  print((workspace.visible_path(home, fixture_paths.top .. "/disk/project/file"):gsub(vim.pesc(home), "")))
+  print(scanned, workspace.home_links_wanted())
+  print(ask({}))
+')
+_assert_eq "ready: files and missing files answer, and the links in HOME are known" \
+  "$(printf 'file,file,repo\n/project/file\n0 false\n')" "$result"
+
+result=$(TEST_HOME=$top/home SLOW=$top/home/mount _ready_lua '
+  print(ask({ home .. "/repo/src/file", home .. "/mount/file" }, 300))
+  open_gate()
+  print(ask({ home .. "/mount/file" }))
+  print("looked: " .. table.concat(looked, " "))
+')
+_assert_eq "ready: a dead mount holds up only its own files, and only up to the limit" \
+  "$(printf 'file\nfile\nlooked: ')" "$result"
+
+result=$(TEST_HOME=$top/home SLOW=$top/home/mount _ready_lua '
+  print(ask({ home .. "/repo" }, nil, { home .. "/repo/src/file", home .. "/mount/file" }))
+  print(ask({}, nil, { home .. "/mount/file" }))
+')
+_assert_eq "ready: what is only nice to know holds nothing up" "$(printf 'file,repo\n')" "$result"
+
+# Holds the looks at markers back until those of two folders wait at the same time.
+cat >"$SLOW_DIR/together.lua" <<'LUA'
+local uv = vim.uv or vim.loop
+local fs_stat, held = uv.fs_stat, {}
+uv.fs_stat = function(path, done)
+  if not done or not path:find("/%.[ghjs][ivj][tgn]?$") or path:find("/%.svn$") then
+    return fs_stat(path, done)
+  end
+  held[#held + 1] = { path, done }
+  if #held == 6 then
+    local waiting = held
+    held = {}
+    for _, look in ipairs(waiting) do
+      fs_stat(look[1], look[2])
+    end
+    uv.fs_stat = fs_stat
+  end
+end
+LUA
+result=$(TEST_HOME=$top/home SLOW_WORKER=$SLOW_DIR/together.lua SLOW=none _ready_lua '
+  print(ask({ home .. "/repo/src/file" }, 5000))
+')
+_assert_eq "ready: it looks at all folders above a file at the same time" "file" "$result"
+
+ln -s "$top/home/mount" "$top/home/dead-link"
+result=$(TEST_HOME=$top/home SLOW=$top/home/dead-link _ready_lua '
+  print(ask({ home .. "/repo" }))
+  print((workspace.visible_path(home, fixture_paths.top .. "/disk/project/file"):gsub(vim.pesc(home), "")))
+  -- It gets another chance, but not with every key.
+  print(workspace.home_links_wanted())
+  print("looked: " .. table.concat(looked, " "))
+')
+rm "$top/home/dead-link"
+_assert_eq "ready: a dead link in HOME keeps nothing back, and the others count" \
+  "$(printf 'repo\n/project/file\nfalse\nlooked: ')" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua '
+  require("nvim_workspace.core.checker").command = function() return { home .. "/no-such-program" } end
+  print(ask({ home .. "/repo", home .. "/gone" }))
+  print((workspace.visible_path(home, fixture_paths.top .. "/disk/project/file"):gsub(vim.pesc(home), "")))
+')
+_assert_eq "ready: without the helper everything goes on as without this check" \
+  "$(printf 'gone,repo\n/project/file')" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua '
+  local spawned = 0
+  require("nvim_workspace.core.uv").spawn = function() spawned = spawned + 1 end
+  local has = vim.fn.has
+  vim.fn.has = function(feature) return feature == "nvim-0.9" and 0 or has(feature) end
+  print(ask({ home .. "/repo" }), spawned)
+')
+_assert_eq "ready: a Neovim that cannot run the helper does not start it" "repo 0" "$(tr '\t' ' ' <<<"$result" | tr -s ' ')"
+
+echo ""
+echo "=== ready: waiting for a key ==="
+
+# `press(keys, ms)` types <F5> and `keys` into another editor, as a user does. There <F5>
+# is handled with `ready.wait()` for something that takes `ms`, or for ever.
+# shellcheck disable=SC2016 # Lua
+press='
+local editor = vim.fn.jobstart(
+  { require("nvim_workspace.core.checker").command()[1], "--embed", "--headless", "-u", "NONE", "-i", "NONE", "-n" },
+  { rpc = true }
+)
+local function run(code, ...)
+  return vim.rpcrequest(editor, "nvim_exec_lua", code, { ... })
+end
+run([[
+  package.path = ...
+  ready = require("nvim_workspace.core.ready")
+  stopped = 0
+  function after(ms)
+    return function(done)
+      waiting = true
+      if ms then
+        vim.defer_fn(function() done(ms) end, ms)
+      end
+      return function() stopped = stopped + 1 end
+    end
+  end
+  vim.keymap.set({ "n", "i" }, "<F5>", function() result = { ready.wait(start, "Looking") } end)
+  vim.keymap.set({ "n", "i" }, "<F12>", function() finished = true end)
+]], package.path)
+local function finish()
+  assert(vim.wait(20000, function() return run("return result ~= nil") end, 5), "still waiting")
+  -- Not together with the others, which can be used up.
+  vim.rpcrequest(editor, "nvim_input", "<F12>")
+  assert(vim.wait(20000, function() return run("return finished") end, 5), "keys left")
+  return ("%s [%s] stopped %d"):format(
+    run("return tostring(result[1]) .. string.char(32) .. tostring(result[2])"),
+    table.concat(vim.rpcrequest(editor, "nvim_buf_get_lines", 0, 0, -1, false), "|"),
+    run("return stopped"))
+end
+local function press(keys, ms)
+  run([[
+    vim.cmd("stopinsert | silent! only | %bwipeout!")
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "one", "two" })
+    result, waiting, finished, stopped = nil, false, false, 0
+    start = after(...)
+  ]], ms)
+  -- An interrupt throws away what was typed before it and not handled yet.
+  local first, interrupt = keys:gsub("<C%-c>", "")
+  vim.rpcrequest(editor, "nvim_input", "<F5>" .. first)
+  if interrupt > 0 then
+    assert(vim.wait(20000, function() return run("return waiting") end, 5), "not waiting")
+    vim.rpcrequest(editor, "nvim_input", "<C-c>")
+  end
+  return finish()
+end
+'
+
+result=$(TEST_HOME=$top/home _ready_lua "$press"'
+  print(press("", 0))
+  print(press("", 20))
+  print(press("", 700))
+  -- Typed with the key: runs after a quick answer, where the key led.
+  print(press("x", 20))
+')
+_assert_eq "wait: an answer comes back, and quick typing goes on after it" \
+  "$(printf 'true 0 [one|two] stopped 0\ntrue 20 [one|two] stopped 0\ntrue 700 [one|two] stopped 0\ntrue 20 [ne|two] stopped 0')" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua "$press"'
+  print(press("ddx"))
+  print(press("ix<Esc>"))
+  print(press("<Esc>"))
+  print(press("<C-c>"))
+')
+_assert_eq "wait: without an answer any key ends it, and does nothing else" \
+  "$(printf 'false nil [one|two] stopped 1\n%.0s' 1 2 3 4)" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua "$press"'
+  -- With the position that Neovim expects after these keys.
+  print(press("<C-LeftRelease><0,0>", 400))
+  print(press("<LeftDrag><0,0><LeftRelease><0,0>", 400))
+')
+_assert_eq "wait: letting go of the mouse button does not end it" \
+  "$(printf 'true 400 [one|two] stopped 0\ntrue 400 [one|two] stopped 0')" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua '
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "one", "two" })
+  vim.keymap.set("n", "<F6>", function() ready.wait(function() end, "Looking") end)
+  vim.cmd("normal " .. vim.keycode("<F6>") .. "ddx")
+  print(table.concat(vim.api.nvim_buf_get_lines(0, 0, -1, false), "|"))
+')
+_assert_eq "wait: it ends within :normal, too" "one|two" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua '
+  local inner
+  vim.defer_fn(function()
+    inner = { ready.wait(function(done) vim.defer_fn(done, 30) end, "Newer") }
+  end, 30)
+  -- The older one would have an answer, but only after the newer one.
+  print(ready.wait(function(done) vim.defer_fn(done, 120) end, "Older"))
+  print(inner[1])
+')
+_assert_eq "wait: a newer one ends the older" "$(printf 'false\ntrue')" "$result"
+
+result=$(TEST_HOME=$top/home _ready_lua '
+  vim.cmd("split")
+  print((ready.wait(function(done)
+    vim.defer_fn(function() vim.cmd("close"); done() end, 20)
+  end, "Looking")))
+')
+_assert_eq "wait: no answer for a window that is gone" "false" "$result"

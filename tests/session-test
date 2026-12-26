@@ -4,6 +4,8 @@ set -eo pipefail
 
 # shellcheck source=tests/helpers.sh
 . "$(dirname "$0")/helpers.sh"
+# shellcheck source=tests/slow-mount.sh
+. "$(dirname "$0")/slow-mount.sh"
 
 echo "=== session integration ==="
 
@@ -371,6 +373,7 @@ result=$(_nvim_lua '
         self.pending = false
       end
       function timer:close() end
+      function timer:unref() end
       function timer:start(next_timeout, next_repeat, next_callback)
         starts = starts + 1
         timeout = next_timeout
@@ -473,3 +476,282 @@ result=$(_nvim_lua '
   print(saves)
 ')
 _assert_eq "session: setup tolerates invalid debounce values" "1" "$result"
+
+# Saving in the background and at the end. The plugin is replaced by one that says where
+# it saves. `launch` is the directory that the editor was started in.
+if [[ "$(_nvim_lua 'print(vim.fn.has("nvim-0.9"))')" != 1 ]]; then
+  echo "skip: sessions saved in the background need Neovim 0.9"
+  exit 0
+fi
+_slow_mount
+back=$(_realpath "$(_tmpdir)")
+mkdir -p "$back/home/notes" "$back/repo/.git" "$back/repo/src" "$back/mount" "$back/launch"
+touch "$back/home/notes/a" "$back/repo/src/b" "$back/mount/c" "$back/launch/d"
+_set_fixture_paths back="$back"
+# shellcheck disable=SC2016 # Lua
+background='
+vim.env.HOME = fixture_paths.back .. "/home"
+local back = fixture_paths.back
+local function short(path) return (path:gsub(vim.pesc(back) .. "/", "")) end
+local saves = {}
+package.loaded.persistence = {
+  load = function() end,
+  save = function() saves[#saves + 1] = short(vim.fn.getcwd()) end,
+}
+local session = require("nvim_workspace.session")
+local function open(...)
+  for _, name in ipairs({ ... }) do vim.cmd.edit(back .. "/" .. name) end
+end
+vim.api.nvim_create_autocmd("VimLeave", { callback = function()
+  io.stdout:write(table.concat(saves, "|"), "\n", "looked: ", table.concat(looked, " "), "\n")
+end })
+'
+
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  open("launch/d", "home/notes/a", "repo/src/b", "mount/c")
+  session.save()
+  local waited = saves
+  saves = {}
+  session.setup({ save_debounce_ms = 10 })
+  vim.api.nvim_exec_autocmds("BufAdd", { modeline = false })
+  vim.wait(20000, function() return #saves == #waited end, 5)
+  vim.wait(50)
+  print(table.concat(waited, "|"))
+  print(vim.deep_equal(waited, saves))
+  saves = {}
+')
+_assert_eq "session: in the background and at the end it saves what it would save at once" \
+  "$(printf 'launch|home/notes|home|repo|mount\ntrue\nlaunch|home/notes|home|repo|mount\nlooked: ')" "$result"
+
+result=$(SLOW=$back/mount _nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  open("mount/c", "home/notes/a", "repo/src/b")
+  session.setup({ save_debounce_ms = 10 })
+  looked = {}
+')
+_assert_eq "session: a dead mount does not hold up the end, and costs only its own session" \
+  "$(printf 'launch|home/notes|home|repo\nlooked: ')" "$result"
+
+result=$(SLOW=$back/home/notes _nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  open("home/notes/a")
+  session.setup({ save_debounce_ms = 10 })
+  looked = {}
+')
+_assert_eq "session: HOME is saved also for a file below it that does not answer" \
+  "$(printf 'launch|home\nlooked: ')" "$result"
+
+result=$(SLOW=$back/launch _nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  open("repo/src/b")
+  session.setup({ save_debounce_ms = 10 })
+  looked = {}
+')
+_assert_eq "session: nothing goes to a launch directory that does not answer" \
+  "$(printf '\nlooked: ')" "$result"
+
+# shellcheck disable=SC2016 # Lua
+detector='
+local later = {}
+require("nvim_workspace").setup({ workspace = {
+  repo_root_detector = function(cwd, opts)
+    if not opts.callback then
+      return "sync"
+    end
+    later[#later + 1] = { cwd = short(cwd), callback = opts.callback }
+    return true
+  end,
+} })
+'
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background$detector"'
+  vim.cmd.cd(back .. "/launch")
+  open("mount/c", "launch/d")
+  session.setup({ save_debounce_ms = 10 })
+  vim.api.nvim_exec_autocmds("BufAdd", { modeline = false })
+  assert(vim.wait(20000, function() return #later == 1 end, 5), "not asked")
+  -- The first session does not wait for that, and nothing else happens meanwhile.
+  vim.wait(50)
+  print(later[1].cwd, table.concat(saves, "|"))
+  later[1].callback(back .. "/repo")
+  later[1].callback(back .. "/home")
+  vim.wait(20000, function() return #saves == 2 end, 5)
+  vim.wait(50)
+  print(table.concat(saves, "|"), #later)
+  saves = {}
+')
+_assert_eq "session: a repository that is found later counts, and at the end the last answer does" \
+  "$(printf 'mount launch\nlaunch|repo 1\nlaunch|repo\nlooked: ')" "$result"
+
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background$detector"'
+  vim.cmd.cd(back .. "/launch")
+  open("mount/c")
+  session.setup({ save_debounce_ms = 60000 })
+')
+_assert_eq "session: at the end a folder that nobody knows is left out" \
+  "$(printf 'launch\nlooked: ')" "$result"
+
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  open("repo/src/b")
+  vim.cmd.lcd(back .. "/home")
+  local heard = 0
+  vim.api.nvim_create_autocmd("DirChanged", { callback = function() heard = heard + 1 end })
+  session.save()
+  print(short(vim.fn.getcwd()), vim.fn.haslocaldir(), short(vim.fn.getcwd(-1, -1)), heard)
+')
+_assert_eq "session: saving leaves the directories of window and editor alone, silently" \
+  "home 1 launch 0" "${result%%$'\n'*}"
+
+# `answer(set)` gives the helper's answer for the save that is waiting.
+# shellcheck disable=SC2016 # Lua
+answers='
+local ready, asked, stopped = require("nvim_workspace.core.ready"), {}, 0
+local ask = ready.ask
+ready.ask = function(paths, callback)
+  asked[#asked + 1] = { paths = paths, callback = callback }
+  return function() stopped = stopped + 1 end, {}
+end
+local function answer(without)
+  local set = {}
+  for _, path in ipairs(asked[#asked].paths) do
+    set[path] = path ~= without or nil
+  end
+  asked[#asked].callback(set)
+end
+session.setup({ save_debounce_ms = 1 })
+local function save()
+  local before = #asked
+  vim.api.nvim_exec_autocmds("BufAdd", { modeline = false })
+  assert(vim.wait(20000, function() return #asked > before end, 1), "no save")
+end
+local function show()
+  print(table.concat(saves, "|"), #asked, stopped)
+  saves = {}
+end
+'
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background$answers"'
+  vim.cmd.cd(back .. "/launch")
+  open("repo/src/b")
+  save()
+  save()
+  show()
+  -- Another directory meanwhile: ask again, for that one.
+  vim.cmd.cd(back .. "/home")
+  answer()
+  show()
+  answer()
+  show()
+  vim.cmd.lcd(back .. "/launch")
+  save()
+  answer(back .. "/home")
+  show()
+  save()
+  answer(back .. "/launch")
+  show()
+  ready.ask = ask
+')
+expected="$(printf ' 2 1\n 3 1\nhome|repo 3 1\nlaunch 4 1\n 5 1')"
+_assert_eq "session: a save starts again for a new one and another directory, and goes nowhere dead" \
+  "$expected" "$(head -n 5 <<<"$result")"
+
+result=$(SLOW=$back/launch _nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  vim.cmd.lcd(back .. "/home")
+  open("repo/src/b")
+  session.setup({ save_debounce_ms = 60000 })
+  looked = {}
+')
+_assert_eq "session: at the end a dead directory behind that of the window costs only the others" \
+  "$(printf 'home\nlooked: ')" "$result"
+
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background$detector"'
+  vim.cmd.cd(back .. "/launch")
+  open("mount/c", "launch/d")
+  local defer_fn = vim.defer_fn
+  vim.defer_fn = function(work, ms) return defer_fn(work, ms == 2000 and 20 or ms) end
+  session.setup({ save_debounce_ms = 1 })
+  vim.api.nvim_exec_autocmds("BufAdd", { modeline = false })
+  assert(vim.wait(20000, function() return #later == 1 end, 5), "not asked")
+  vim.wait(100)
+  -- Too late for this save, but good for the next one.
+  later[1].callback(back .. "/repo")
+  vim.wait(20)
+  print(table.concat(saves, "|"))
+  saves = {}
+')
+_assert_eq "session: a detector that takes too long holds up one save only" \
+  "$(printf 'launch\nlaunch|repo\nlooked: ')" "$result"
+
+# Answers for one file after the other, and takes longer for all than a pause may take.
+cat >"$SLOW_DIR/one-by-one.lua" <<'LUA'
+local uv = vim.uv or vim.loop
+local fs_stat, count = uv.fs_stat, 0
+uv.fs_stat = function(path, done)
+  if not done or not path:find("/many/%d$") then
+    return fs_stat(path, done)
+  end
+  count = count + 1
+  local timer = uv.new_timer()
+  timer:start(80 * count, 0, function()
+    timer:close()
+    fs_stat(path, done)
+  end)
+end
+LUA
+for ((i = 1; i <= 6; i++)); do
+  mkdir -p "$back/many-$i/many" "$back/many-$i/.git"
+  touch "$back/many-$i/many/$i"
+done
+result=$(SLOW_WORKER=$SLOW_DIR/one-by-one.lua SLOW=none _nvim_lua "$SLOW_MOUNT_LUA$background"'
+  vim.cmd.cd(back .. "/launch")
+  for i = 1, 6 do open(("many-%d/many/%d"):format(i, i)) end
+  session.setup({ save_debounce_ms = 60000 })
+')
+_assert_eq "session: the end waits as long as answers come in" \
+  "$(printf 'launch|many-1|many-2|many-3|many-4|many-5|many-6\nlooked: ')" "$result"
+
+result=$(SLOW=$back/mount _nvim_lua "$SLOW_MOUNT_LUA$background"'
+  local buffers = 0
+  session.load_current({ load = function()
+    vim.cmd.badd(back .. "/gone")
+    vim.cmd.badd(SLOW .. "/gone")
+    vim.cmd.badd(back .. "/launch/d")
+  end })
+  looked = {}
+  local function names()
+    local list = {}
+    for _, buffer in ipairs(vim.api.nvim_list_bufs()) do
+      local name = vim.api.nvim_buf_get_name(buffer)
+      list[#list + 1] = name ~= "" and short(name) or nil
+    end
+    return table.concat(list, "|")
+  end
+  print(names())
+  vim.wait(20000, function() return names():sub(1, 4) ~= "gone" end, 5)
+  print(names())
+  saves = {}
+')
+_assert_eq "session: restored files that are gone vanish, and one that does not answer stays" \
+  "$(printf 'gone|mount/gone|launch/d\nmount/gone|launch/d\n\nlooked: ')" "$result"
+
+result=$(_nvim_lua "$SLOW_MOUNT_LUA$background$answers"'
+  session.load_current({ load = function()
+    vim.cmd.edit(back .. "/gone")
+    vim.cmd.badd(back .. "/gone-too")
+  end })
+  -- Not the question of the save that opening these files leads to.
+  local prune
+  assert(vim.wait(20000, function()
+    for _, question in ipairs(asked) do
+      prune = question.paths[1] == back .. "/gone" and question or prune
+    end
+    return prune
+  end, 1), "no question")
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "typed" })
+  prune.callback({ [back .. "/gone"] = true, [back .. "/gone-too"] = true })
+  print(vim.api.nvim_get_current_line(), vim.fn.bufexists(back .. "/gone-too"))
+  ready.ask = ask
+')
+_assert_eq "session: a restored file that is gone stays if somebody has typed into it" \
+  "typed 0" "$(head -n 1 <<<"$result")"

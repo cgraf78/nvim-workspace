@@ -2,12 +2,18 @@ local M = {}
 local uv = require("nvim_workspace.core.uv")
 local reveal_scheduled = false
 local last_files = {}
+-- By tab, the names of files entered since `last_files` was set, newest last. Nobody has
+-- looked at them yet: each window switch would wait for a file on a slow mount.
+local entered = {}
+local max_entered = 20
+-- After that the tree stays where it is, until the next switch.
+local reveal_limit_ms = 5000
 
 local function workspace()
   return require("nvim_workspace.core.workspace")
 end
 
-local function current_file()
+local function current_name()
   if vim.bo.filetype == "neo-tree" or vim.bo.buftype ~= "" then
     return nil
   end
@@ -16,20 +22,28 @@ local function current_file()
   if path == "" or path:match("^%w[%w+.-]*://") then
     return nil
   end
-
-  local stat = uv.fs_stat(path)
-  if stat and stat.type == "directory" then
-    return nil
-  end
-  if not stat then
-    -- Named new buffers still have useful scope, but cannot be revealed yet.
-    local parent = uv.fs_stat(vim.fs.dirname(path))
-    if not parent or parent.type ~= "directory" then
-      return nil
-    end
-  end
-
   return path
+end
+
+local function has_scope(path)
+  local stat = uv.fs_stat(path)
+  if stat then
+    return stat.type ~= "directory"
+  end
+  -- Named new buffers still have useful scope, but cannot be revealed yet.
+  local parent = uv.fs_stat(vim.fs.dirname(path))
+  return parent ~= nil and parent.type == "directory"
+end
+
+local function current_file()
+  local path = current_name()
+  return path and has_scope(path) and path or nil
+end
+
+-- The functions below take `answered`, the files that may be looked at. Without it that
+-- is any file, and the caller waits for them.
+local function may_look(path, answered)
+  return not answered or answered[path] == true
 end
 
 local function current_filesystem_root()
@@ -155,8 +169,11 @@ local function root_for_file(path, root)
 end
 
 ---Return this tab's browsing root, adapting it only for an outside file.
-function M.root_dir()
+function M.root_dir(answered)
   local root = current_filesystem_root()
+  if root and not may_look(root, answered) then
+    root = nil
+  end
   local path = current_file()
   if path then
     return root_for_file(path, root)
@@ -164,13 +181,68 @@ function M.root_dir()
   return root or workspace().default_root()
 end
 
+-- Wait for the files that opening the tree looks at. Returns those that have answered, or
+-- nil if the user gave up on the file of the buffer or on the given root. A key also ends
+-- the wait for the present root or for a file entered before. The tree then opens with what
+-- has answered.
+local function wait_to_open(root)
+  local ready = require("nvim_workspace.core.ready")
+  local name = current_name()
+  local needed, present = { name }, nil
+  if type(root) == "string" then
+    needed[#needed + 1] = vim.fs.normalize(root)
+  else
+    present = current_filesystem_root()
+  end
+  local answered = ready.wait_for(needed, { present })
+  if not answered then
+    return nil
+  end
+  local gave_up = false
+  -- Whether `path` answers, now or after a wait.
+  local function answers(path)
+    if not answered[path] and not gave_up then
+      local more = ready.wait_for({ path })
+      gave_up = not more
+      answered = vim.tbl_extend("force", answered, more or {})
+    end
+    return answered[path]
+  end
+
+  if present then
+    answers(present)
+  end
+  if name and has_scope(name) then
+    return answered
+  end
+  -- The last file is the newest one that is there. An older one, which may be on a dead
+  -- mount, is of no interest then.
+  local tab = vim.api.nvim_get_current_tabpage()
+  local names = entered[tab] or {}
+  for i = #names, 1, -1 do
+    if answers(names[i]) and has_scope(names[i]) then
+      return answered
+    end
+  end
+  local last = last_files[tab]
+  if last and not answers(last) then
+    -- After a key it still counts if it answers at once.
+    answered = vim.tbl_extend("force", answered, ready.wait_for({}, { last }) or {})
+  end
+  return answered
+end
+
+-- Nil if the file does not answer and the user pressed a key.
 function M.context_root()
+  if not require("nvim_workspace.core.ready").wait_for_buffer() then
+    return nil
+  end
   local ws = workspace()
   return ws.canonical(ws.repo_root(ws.current_buffer_dir()))
 end
 
-function M.reveal_file(root, path)
-  path = path or M.remember_current_file() or last_files[vim.api.nvim_get_current_tabpage()]
+function M.reveal_file(root, path, answered)
+  path = path or M.remember_current_file() or M.last_file(answered)
   if type(path) ~= "string" or path == "" then
     return nil
   end
@@ -184,7 +256,11 @@ end
 
 function M.open(root, opts)
   opts = opts or {}
-  root = workspace().normalize(root or M.root_dir())
+  local answered = wait_to_open(root)
+  if not answered then
+    return
+  end
+  root = workspace().normalize(root or M.root_dir(answered))
   local policy = M.filesystem_policy(root)
   M.apply_filesystem_policy(policy)
 
@@ -195,7 +271,7 @@ function M.open(root, opts)
     -- Explicit false prevents Neo-tree from inferring an outside reveal from
     -- follow_current_file, including when an explicit Home root was requested.
     reveal = false,
-    reveal_file = opts.reveal ~= false and M.reveal_file(root) or nil,
+    reveal_file = opts.reveal ~= false and M.reveal_file(root, nil, answered) or nil,
     dir = root,
   }, policy)
 end
@@ -214,10 +290,16 @@ function M.filesystem_mappings()
       M.open(workspace().default_root(), { action = "focus" })
     end,
     ["<C-w>"] = function()
-      M.open(M.context_root(), { action = "focus" })
+      local root = M.context_root()
+      if root then
+        M.open(root, { action = "focus" })
+      end
     end,
     ["<C-d>"] = function()
-      M.prompt_for_root(M.context_root())
+      local root = M.context_root()
+      if root then
+        M.prompt_for_root(root)
+      end
     end,
   }
 end
@@ -225,23 +307,48 @@ end
 function M.remember_current_file()
   local path = current_file()
   if path then
-    last_files[vim.api.nvim_get_current_tabpage()] = path
+    local tab = vim.api.nvim_get_current_tabpage()
+    last_files[tab], entered[tab] = path, nil
   end
   return path
 end
 
-function M.reveal_open_tree()
-  reveal_scheduled = false
+-- The last file of this tab.
+function M.last_file(answered)
+  local tab = vim.api.nvim_get_current_tabpage()
+  local names = entered[tab] or {}
+  entered[tab] = nil
+  for i = #names, 1, -1 do
+    if may_look(names[i], answered) and has_scope(names[i]) then
+      last_files[tab] = names[i]
+      break
+    end
+  end
+  local last = last_files[tab]
+  return last and may_look(last, answered) and last or nil
+end
 
-  local path = M.remember_current_file()
+local function note_current_file()
+  local path = current_name()
   if not path then
     return
   end
+  local tab = vim.api.nvim_get_current_tabpage()
+  local names = vim.tbl_filter(function(name)
+    return name ~= path
+  end, entered[tab] or {})
+  names[#names + 1] = path
+  if #names > max_entered then
+    table.remove(names, 1)
+  end
+  entered[tab] = names
+end
 
+-- The root of the tree of this tab if it is open beside the files, and its state.
+function M.open_tree_root()
   local ok_manager, manager = pcall(require, "neo-tree.sources.manager")
   local ok_renderer, renderer = pcall(require, "neo-tree.ui.renderer")
-  local ok_command, command = pcall(require, "neo-tree.command")
-  if not ok_manager or not ok_renderer or not ok_command then
+  if not ok_manager or not ok_renderer then
     return
   end
 
@@ -254,6 +361,41 @@ function M.reveal_open_tree()
     or state.current_position == "current"
     or not renderer.window_exists(state)
   then
+    return
+  end
+  return state.path, state
+end
+
+-- Let an open tree follow the current file, once that has answered.
+function M.reveal_open_tree()
+  reveal_scheduled = false
+
+  local path = current_name()
+  local root = path and M.open_tree_root()
+  if not root then
+    return
+  end
+  require("nvim_workspace.core.ready").ask({ path, root }, function(answered)
+    if
+      answered[path]
+      and answered[root]
+      and current_name() == path
+      and M.open_tree_root() == root
+    then
+      M.reveal_now()
+    end
+  end, reveal_limit_ms)
+end
+
+function M.reveal_now()
+  local path = M.remember_current_file()
+  if not path then
+    return
+  end
+
+  local _, state = M.open_tree_root()
+  local ok_command, command = pcall(require, "neo-tree.command")
+  if not state or not ok_command then
     return
   end
 
@@ -306,12 +448,17 @@ function M.setup_follow_autocmd()
           last_files[tab] = nil
         end
       end
+      for tab in pairs(entered) do
+        if not vim.api.nvim_tabpage_is_valid(tab) then
+          entered[tab] = nil
+        end
+      end
     end,
   })
   vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
     group = group,
     callback = function()
-      M.remember_current_file()
+      note_current_file()
       M.schedule_reveal_open_tree()
     end,
   })

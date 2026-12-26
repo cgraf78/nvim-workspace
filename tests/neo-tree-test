@@ -4,6 +4,8 @@ set -eo pipefail
 
 # shellcheck source=tests/helpers.sh
 . "$(dirname "$0")/helpers.sh"
+# shellcheck source=tests/slow-mount.sh
+. "$(dirname "$0")/slow-mount.sh"
 
 echo "=== neo-tree integration ==="
 
@@ -43,6 +45,9 @@ _assert_eq "neo-tree: root_dir defaults new opens to home" "$tmp/home" "$result"
 
 result=$(_nvim_lua "
   package.loaded['nvim_workspace.core.workspace'] = {
+    home_links_wanted = function()
+      return false
+    end,
     current_buffer_dir = function()
       print('current-buffer-dir')
       return fixture_paths.tmp .. '/home/project/src'
@@ -76,6 +81,9 @@ result=$(_nvim_lua "
     end,
   }
   package.loaded['nvim_workspace.core.workspace'] = {
+    home_links_wanted = function()
+      return false
+    end,
     current_buffer_dir = function()
       error('workspace root should not be recomputed inside neo-tree')
     end,
@@ -237,6 +245,9 @@ _assert_eq "neo-tree: shared navigation applies large-root policy" "$expected" "
 result=$(_nvim_lua "
   local opened = {}
   package.loaded['nvim_workspace.core.workspace'] = {
+    home_links_wanted = function()
+      return false
+    end,
     default_root = function()
       return fixture_paths.tmp .. '/home'
     end,
@@ -484,3 +495,150 @@ result=$(_nvim_lua "
 ")
 expected="$(printf '%s\nnil' "$tmp/external")"
 _assert_eq "neo-tree: URI buffers preserve existing root without filesystem fallback" "$expected" "$result"
+
+if [[ "$(_nvim_lua 'print(vim.fn.has("nvim-0.9"))')" != 1 ]]; then
+  echo "skip: files that do not answer need Neovim 0.9"
+  exit 0
+fi
+_slow_mount
+mkdir -p "$tmp/mount"
+touch "$tmp/mount/file" "$tmp/mount/other"
+result=$(SLOW=$tmp/mount _nvim_lua "$SLOW_MOUNT_LUA"'
+  local paths = require("nvim_workspace.neo_tree")
+  paths.setup_follow_autocmd()
+  vim.cmd.edit(SLOW .. "/file")
+  vim.cmd.split(SLOW .. "/other")
+  looked = {}
+  for _ = 1, 5 do
+    vim.cmd.wincmd("w")
+  end
+  -- Longer than the pause before an open tree follows.
+  vim.wait(300)
+  print("looked: " .. table.concat(looked, " "))
+  vim.cmd.edit(fixture_paths.tmp .. "/mount")
+  vim.bo.buftype = ""
+  vim.api.nvim_exec_autocmds("BufEnter", { buffer = 0 })
+  vim.api.nvim_set_current_buf(vim.api.nvim_create_buf(true, false))
+  vim.bo.buftype = "nofile"
+  print((paths.last_file():gsub(".*/", "")))
+')
+_assert_eq "neo-tree: switching windows looks at no file, and the last one is found when needed" \
+  "$(printf 'looked: \nfile')" "$result"
+
+# A tree beside the files, in a tab whose earlier file and root are on a dead mount.
+# shellcheck disable=SC2016 # Lua
+tree='
+vim.env.HOME = fixture_paths.tmp .. "/home"
+local tree_root = SLOW
+package.loaded["neo-tree.sources.manager"] = { get_state = function() return { path = tree_root } end }
+package.loaded["neo-tree.ui.renderer"] = { window_exists = function() return true end }
+local shown = {}
+package.loaded["neo-tree.command"] = { execute = function(args)
+  shown[#shown + 1] = (args.dir:gsub(".*/", "")) .. " " .. tostring(args.reveal_file and args.reveal_file:gsub(".*/", ""))
+end }
+local paths = require("nvim_workspace.neo_tree")
+'
+result=$(SLOW=$tmp/mount _nvim_lua "$SLOW_MOUNT_LUA$tree"'
+  paths.setup_follow_autocmd()
+  vim.cmd.edit(SLOW .. "/file")
+  vim.cmd.edit(fixture_paths.tmp .. "/external/src/file.lua")
+  looked = {}
+  -- A key ends the wait for the present root.
+  local function press()
+    vim.api.nvim_feedkeys("x", "t", false)
+  end
+  press()
+  paths.open(nil, { action = "focus" })
+  paths.open(fixture_paths.tmp .. "/standalone")
+  local buffer = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_set_current_buf(buffer)
+  vim.bo.buftype = "nofile"
+  paths.open(fixture_paths.tmp .. "/external")
+  press()
+  paths.open()
+  print(table.concat(shown, "|"))
+  -- The user gives up on a root that does not answer.
+  require("nvim_workspace.core.ready").wait_for = function() return nil end
+  paths.open(SLOW)
+  print(paths.context_root(), #shown, "looked: " .. table.concat(looked, " "))
+')
+_assert_eq "neo-tree: opening does without files and a root that do not answer" \
+  "$(printf 'external file.lua|standalone nil|external file.lua|home nil\nnil 4 looked: ')" "$result"
+
+result=$(SLOW=$tmp/mount _nvim_lua "$SLOW_MOUNT_LUA$tree"'
+  local ready, callback, asked = require("nvim_workspace.core.ready")
+  ready.ask = function(files, given) asked, callback = files, given end
+  local revealed = 0
+  paths.reveal_now = function() revealed = revealed + 1 end
+  local file = fixture_paths.tmp .. "/external/src/file.lua"
+  vim.cmd.edit(file)
+  tree_root = fixture_paths.tmp
+  local all = { [file] = true, [tree_root] = true }
+  local function follow(answered, change)
+    paths.reveal_open_tree()
+    if change then change() end
+    callback(answered)
+    print(revealed)
+  end
+  follow(all)
+  follow({ [file] = true })
+  follow({ [tree_root] = true })
+  follow(all, function() tree_root = SLOW end)
+  tree_root = fixture_paths.tmp
+  follow(all, function() vim.cmd.edit(fixture_paths.tmp .. "/standalone/file.lua") end)
+')
+_assert_eq "neo-tree: an open tree follows only files that answer and are still current" \
+  "$(printf '1\n1\n1\n1\n1')" "$result"
+
+result=$(SLOW=$tmp/mount _nvim_lua "$SLOW_MOUNT_LUA$tree"'
+  vim.cmd.edit(SLOW .. "/file")
+  paths.remember_current_file()
+  local buffer = vim.api.nvim_create_buf(true, false)
+  vim.api.nvim_set_current_buf(buffer)
+  vim.bo.buftype = "nofile"
+  -- A disk that wakes up, later than anybody waits for what is optional.
+  vim.defer_fn(open_gate, 300)
+  paths.open()
+  print(table.concat(shown, "|"))
+')
+_assert_eq "neo-tree: opening waits for a slow root and the last file" "mount file" "$result"
+
+# The last file is the newest one that is there, for a window without a file and for one
+# whose name is no file. An older one on a dead mount keeps nobody waiting.
+result=$(SLOW=$tmp/mount _nvim_lua "$SLOW_MOUNT_LUA$tree"'
+  tree_root = fixture_paths.tmp
+  local file = fixture_paths.tmp .. "/external/src/file.lua"
+  local function open_from(name)
+    if name then
+      vim.cmd.edit(name)
+      vim.bo.buftype = ""
+    else
+      vim.api.nvim_set_current_buf(vim.api.nvim_create_buf(true, false))
+      vim.bo.buftype = "nofile"
+    end
+    local begun = vim.loop.hrtime()
+    paths.open()
+    -- Nobody presses a key, and a dead file is given up after 20 seconds.
+    print(vim.loop.hrtime() - begun < 10e9 and "opened" or "waited")
+  end
+  vim.cmd.edit(SLOW .. "/file")
+  paths.remember_current_file()
+  open_from(file)
+  paths.setup_follow_autocmd()
+  vim.cmd.edit(SLOW .. "/file")
+  vim.cmd.edit(file)
+  open_from()
+  vim.cmd.edit(file)
+  open_from(fixture_paths.tmp .. "/external/src")
+  vim.cmd.edit(file)
+  open_from(fixture_paths.tmp .. "/external/missing/new")
+  -- One key gives up on all dead ones.
+  vim.cmd.edit(SLOW .. "/file")
+  vim.cmd.edit(SLOW .. "/other")
+  vim.api.nvim_feedkeys("x", "t", false)
+  open_from()
+  print(table.concat(shown, "|"))
+')
+name=${tmp##*/}
+_assert_eq "neo-tree: opening selects the last file that is there, and waits for no older one" \
+  "$(printf 'opened\nopened\nopened\nopened\nopened\n%s file.lua|%s file.lua|%s file.lua|%s file.lua|%s file.lua' "$name" "$name" "$name" "$name" "$name")" "$result"

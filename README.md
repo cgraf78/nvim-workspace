@@ -261,6 +261,11 @@ definition first, then falls back to literal file references and shell-symbol
 lookup when useful. Shell-like filetypes check literal paths before LSP because
 quoted paths are common and shell LSP coverage is uneven.
 
+A search or a file that takes long does not block the editor for good: any key ends
+the wait and does nothing else, and after half a second a message says so. A
+repository that `large_root_detector` calls large is never searched with `rg`. The
+registered grep sources are asked for the definition instead.
+
 Use `setup({ navigation = ... })` to adjust the generic policy:
 
 ```lua

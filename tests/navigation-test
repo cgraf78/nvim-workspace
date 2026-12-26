@@ -4,6 +4,8 @@ set -eo pipefail
 
 # shellcheck source=tests/helpers.sh
 . "$(dirname "$0")/helpers.sh"
+# shellcheck source=tests/slow-mount.sh
+. "$(dirname "$0")/slow-mount.sh"
 
 echo "=== navigation integration ==="
 
@@ -31,6 +33,9 @@ case "${NAV_RG_MODE:-single}" in
   tests)
     printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":2,"submatches":[{"start":0}]}}\n' "$NAV_RG_TEST"
     printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":9,"submatches":[{"start":3}]}}\n' "$NAV_RG_PATH"
+    ;;
+  never)
+    exec sleep 60
     ;;
   multiple)
     printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":2,"submatches":[{"start":0}]}}\n' "$NAV_RG_PATH"
@@ -454,6 +459,7 @@ result=$(_nvim_lua "
     handler({ [99] = { result = {} } })
   end
   navigation['goto']()
+  vim.wait(20000, function() return vim.api.nvim_buf_get_name(0):find('target') ~= nil end, 5)
   vim.lsp.get_clients = function()
     return {}
   end
@@ -523,3 +529,264 @@ _assert_eq "navigation: goto_mouse moves to the clicked buffer position safely" 
   "$expected" "$result"
 
 echo ""
+
+if [[ "$(_nvim_lua 'print(type(vim.system))')" != "function" ]]; then
+  echo "skip: searches in the background need Neovim 0.10"
+  exit 0
+fi
+
+# A shell file whose cursor is on `target_fn`, and a policy that searches the project.
+# shellcheck disable=SC2016 # Lua
+shell_file='
+local project = fixture_paths.project
+vim.env.NAV_RG_PATH = project .. "/lib/target.sh"
+vim.env.NAV_RG_ARGS = fixture_paths.tmp .. "/" .. vim.env.RG_LOG
+package.loaded["test_shell_policy"] = {
+  search_paths_for = function() return { project }, { "*.sh" }, project end,
+}
+local large = false
+require("nvim_workspace").setup({
+  large_root_detector = function() return large end,
+  navigation = { shell_module = "test_shell_policy", path_first_filetypes = {} },
+})
+local navigation = require("nvim_workspace.navigation")
+local notes = {}
+vim.notify = function(text) notes[#notes + 1] = text end
+vim.cmd.edit(project .. "/src/current.sh")
+vim.bo.filetype = "sh"
+vim.api.nvim_buf_set_lines(0, 0, -1, false, { "target_fn", "second" })
+local function place()
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  return ("%s:%d:%d"):format(vim.fs.basename(vim.api.nvim_buf_get_name(0)), cursor[1], cursor[2])
+end
+'
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-plain _nvim_lua "$shell_file"'
+  navigation.follow()
+  print(place(), #notes)
+')
+_assert_eq "navigation: following goes to the shell function that rg finds" \
+  "$(printf 'target.sh:3:2 0')" "$result"
+
+result=$(PATH="$bin:$PATH" NAV_RG_MODE=never RG_LOG=rg-never _nvim_lua "$shell_file"'
+  local system, process = vim.system
+  vim.system = function(command, ...)
+    process = system(command, ...)
+    return process
+  end
+  vim.keymap.set("n", "<F5>", navigation.follow)
+  vim.api.nvim_feedkeys(vim.keycode("<F5>ddx"), "tx", false)
+  print(place(), #notes, vim.api.nvim_buf_line_count(0))
+  print(process:wait(20000).signal)
+')
+_assert_eq "navigation: a key ends a long search, and changes nothing" \
+  "$(printf 'current.sh:1:0 0 2\n15')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-large _nvim_lua "$shell_file"'
+  large = true
+  local asked, roots = {}, {}
+  require("nvim_workspace").register_grep_source(function(text, done, root)
+    asked[#asked + 1] = text
+    roots[root] = true
+    -- Uses, another name, another kind of file; then the definition, in parts.
+    done({
+      project .. "/src/other.sh:4:1:  target_fn() # not a definition",
+      project .. "/src/other.sh:5:1:target_fn2() {",
+      project .. "/src/notes.txt:6:1:target_fn() {",
+    }, { partial = true })
+    done({ project .. "/lib/target.sh:7:1:  function target_fn {" })
+  end)
+  navigation.follow()
+  print(place(), #notes)
+  print(table.concat(asked, "|"), roots[project])
+  print(#navigation.shell_locations("target_fn"))
+  print((vim.uv.fs_stat(vim.env.NAV_RG_ARGS)))
+')
+_assert_eq "navigation: a large repository is asked through its index, and never searched" \
+  "$(printf 'target.sh:7:0 0\ntarget_fn()|target_fn ()|function target_fn|target_fn { true\n0\nnil')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-large-none _nvim_lua "$shell_file"'
+  large = true
+  navigation.follow()
+  print(place(), #notes, notes[1]:find("too large", 1, true) ~= nil)
+  print((vim.uv.fs_stat(vim.env.NAV_RG_ARGS)))
+')
+_assert_eq "navigation: without an index a large repository gives a hint" \
+  "$(printf 'current.sh:1:0 1 true\nnil')" "$result"
+
+# The language server answers `ms` later that it knows nothing.
+# shellcheck disable=SC2016 # Lua
+server='
+local client = { id = 99, offset_encoding = "utf-16", stop = function() end, supports_method = function() return true end }
+vim.lsp.get_clients = function() return { client } end
+vim.lsp.get_client_by_id = function() return client end
+vim.lsp.buf_request_all = function(_, _, _, handler)
+  vim.defer_fn(function() handler({ [99] = { result = {} } }) end, 20)
+end
+'
+result=$(PATH="$bin:$PATH" RG_LOG=rg-server _nvim_lua "$shell_file$server"'
+  navigation.follow()
+  vim.wait(20000, function() return place():find("target") ~= nil end, 5)
+  print(place(), #notes)
+  vim.lsp.get_clients = function() return {} end
+')
+_assert_eq "navigation: a server without an answer leads to the search" \
+  "$(printf 'target.sh:3:2 0')" "$result"
+
+result=$(PATH="$bin:$PATH" NAV_RG_MODE=never RG_LOG=rg-moved _nvim_lua "$shell_file$server"'
+  local system, exit = vim.system
+  vim.system = function(command, options, on_exit)
+    if command[1] == "rg" then
+      exit = on_exit
+      return { kill = function() end }
+    end
+    return system(command, options, on_exit)
+  end
+  navigation.follow()
+  assert(vim.wait(20000, function() return exit end, 5), "no search")
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  exit({ code = 0, signal = 0, stdout = vim.json.encode({ type = "match", data = {
+    path = { text = project .. "/lib/target.sh" }, line_number = 3, submatches = { { start = 0 } },
+  } }) })
+  vim.wait(50)
+  print(place(), #notes)
+  vim.lsp.get_clients = function() return {} end
+')
+_assert_eq "navigation: a late find does not take the user away from another line" \
+  "$(printf 'current.sh:2:0 0')" "$result"
+
+# What goes on in the background ends with the key that needed it.
+# shellcheck disable=SC2016 # Lua
+searches='
+local system, running, exits = vim.system, 0, {}
+vim.system = function(command, options, on_exit)
+  if command[1] ~= "rg" then
+    return system(command, options, on_exit)
+  end
+  running = running + 1
+  exits[#exits + 1] = on_exit
+  return { kill = function() running = running - 1 end }
+end
+local function follow()
+  local before = #exits
+  navigation.follow()
+  assert(vim.wait(20000, function() return #exits > before end, 5), "no search")
+end
+local function found(signal)
+  return { code = 0, signal = signal or 0, stdout = vim.json.encode({ type = "match", data = {
+    path = { text = project .. "/lib/target.sh" }, line_number = 3, submatches = { { start = 0 } },
+  } }) }
+end
+'
+result=$(PATH="$bin:$PATH" RG_LOG=rg-stop _nvim_lua "$shell_file$server$searches"'
+  follow()
+  follow()
+  print(running)
+  vim.api.nvim_win_set_cursor(0, { 2, 0 })
+  vim.api.nvim_exec_autocmds("CursorMoved", {})
+  print(running)
+  vim.api.nvim_win_set_cursor(0, { 1, 0 })
+  follow()
+  -- The cursor is where it was.
+  vim.api.nvim_exec_autocmds("CursorMoved", {})
+  print(running)
+  vim.api.nvim_exec_autocmds("VimLeavePre", { group = "nvim_workspace_navigation" })
+  print(running)
+  vim.lsp.get_clients = function() return {} end
+')
+_assert_eq "navigation: a search ends with the next one, when the user goes on, and with the editor" \
+  "$(printf '1\n0\n1\n0')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-changed _nvim_lua "$shell_file$server$searches"'
+  follow()
+  vim.api.nvim_buf_set_lines(0, 1, 1, false, { "new" })
+  exits[1](found())
+  vim.wait(50)
+  print(place())
+  follow()
+  exits[2](found(15))
+  vim.wait(50)
+  print(place(), #notes)
+  vim.lsp.get_clients = function() return {} end
+')
+_assert_eq "navigation: a find is dropped after an edit, and one of a program that was killed" \
+  "$(printf 'current.sh:1:0\ncurrent.sh:1:0 1')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-index-stop _nvim_lua "$shell_file"'
+  large = true
+  local ended, answers = 0, {}
+  require("nvim_workspace").register_grep_source(function(_, done)
+    answers[#answers + 1] = done
+    return function() ended = ended + 1 end
+  end)
+  vim.keymap.set("n", "<F5>", navigation.follow)
+  vim.api.nvim_feedkeys(vim.keycode("<F5>dd"), "tx", false)
+  for _, done in ipairs(answers) do
+    done({ project .. "/lib/target.sh:7:1:target_fn() {" })
+  end
+  vim.wait(50)
+  print(place(), #answers, ended)
+')
+_assert_eq "navigation: a key ends all questions to the index" "current.sh:1:0 4 4" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-no-root _nvim_lua "$shell_file"'
+  large = true
+  package.loaded["test_shell_policy"].search_paths_for = function() return { project } end
+  navigation.follow()
+  print(#navigation.shell_locations("target_fn"), (vim.uv.fs_stat(vim.env.NAV_RG_ARGS)))
+')
+_assert_eq "navigation: a policy that names no root does not lead rg into a large one" "0 nil" "$result"
+
+_slow_mount
+mkdir -p "$tmp/dead"
+result=$(PATH="$bin:$PATH" SLOW=$tmp/dead RG_LOG=rg-dead _nvim_lua "$SLOW_MOUNT_LUA$shell_file$server"'
+  vim.cmd.cd(SLOW)
+  looked = {}
+  local asked = 0
+  vim.lsp.buf_request_all = function() asked = asked + 1 end
+  vim.bo.filetype = "lua"
+  navigation.follow()
+  -- A text that can be a file in the dead directory, too.
+  vim.api.nvim_buf_set_lines(0, 0, 1, false, { "../lib/target.sh" })
+  navigation.follow()
+  vim.lsp.get_clients = function() return {} end
+  navigation.follow()
+  print(asked, place(), "looked: " .. table.concat(looked, " "))
+')
+_assert_eq "navigation: a dead current directory keeps neither the server nor a file back" \
+  "2 target.sh:1:0 looked: " "$result"
+
+# As above, but with a gate that opens later.
+mkdir -p "$tmp/dead/deep"
+touch "$tmp/dead/deep/only-here.sh"
+result=$(PATH="$bin:$PATH" SLOW=$tmp/dead RG_LOG=rg-late _nvim_lua "$SLOW_MOUNT_LUA$shell_file"'
+  vim.cmd.cd(SLOW)
+  vim.bo.filetype = "lua"
+  vim.api.nvim_buf_set_lines(0, 0, 1, false, { "deep/only-here.sh" })
+  vim.defer_fn(open_gate, 300)
+  navigation.follow()
+  print(place(), #notes)
+')
+_assert_eq "navigation: a slow current directory is waited for when only it can have the file" \
+  "only-here.sh:1:0 0" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-twice _nvim_lua "$shell_file$server$searches"'
+  -- Both keys come before the first answer.
+  navigation.follow()
+  navigation.follow()
+  assert(vim.wait(20000, function() return #exits > 0 end, 5), "no search")
+  vim.wait(200)
+  print(running)
+  vim.lsp.get_clients = function() return {} end
+')
+_assert_eq "navigation: of two quick keys only one search is left" "1" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-direct _nvim_lua "$shell_file$server$searches"'
+  follow()
+  -- The server is gone, so the next key searches at once. Another key ends that.
+  vim.lsp.get_clients = function() return {} end
+  vim.keymap.set("n", "<F5>", navigation.follow)
+  vim.api.nvim_feedkeys(vim.keycode("<F5>x"), "tx", false)
+  print(running, #exits)
+')
+_assert_eq "navigation: a key without a server stops the search of the key before" "0 2" "$result"

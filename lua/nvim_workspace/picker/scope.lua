@@ -82,13 +82,18 @@ function M.is_large_search_root(root)
 end
 
 -- Return the search root, and a function for the directory that the user came from.
--- Only the keys that change the root need that one, and finding it reads the disk.
+-- Only the keys that change the root need that one, and finding it reads the disk. With
+-- `true` it returns what it looks at instead.
 function M.resolve_root(opts)
   opts = opts or {}
   local context = opts.context_root
   if type(context) ~= "function" then
-    local given, later = context, workspace.later_buffer_dir()
-    context = function()
+    local given = context
+    local later, paths = workspace.later_buffer_dir()
+    context = function(only_paths)
+      if only_paths then
+        return given and { given } or paths
+      end
       return given and workspace.normalize(given) or later()
     end
   end
@@ -861,6 +866,7 @@ end
 function M.attach_picker_mappings(prompt_bufnr, map, opts)
   opts = opts or {}
   local actions = require("telescope.actions")
+  local ready = require("nvim_workspace.core.ready")
   local _, context_root = M.resolve_root({ context_root = opts.context_root })
 
   local function open(new_root)
@@ -894,10 +900,15 @@ function M.attach_picker_mappings(prompt_bufnr, map, opts)
   end)
 
   map_both("<C-w>", function()
-    reopen(workspace.repo_root(context_root()))
+    if ready.wait_for(context_root(true)) then
+      reopen(workspace.repo_root(context_root()))
+    end
   end)
 
   map_both("<C-d>", function()
+    if not ready.wait_for(context_root(true)) then
+      return
+    end
     actions.close(prompt_bufnr)
     vim.schedule(function()
       M.prompt_for_root(context_root(), open)
