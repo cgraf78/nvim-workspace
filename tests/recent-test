@@ -5,132 +5,517 @@ set -eo pipefail
 # shellcheck source=tests/helpers.sh
 . "$(dirname "$0")/helpers.sh"
 
-echo "=== recent: merge ==="
+if [[ "$(nvim --headless -u NONE -i NONE -c 'lua io.stdout:write(type(vim.system))' -c 'qa!' 2>/dev/null)" != "function" ]]; then
+  echo "skip: recent files need Neovim 0.10"
+  exit 0
+fi
 
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local r = recent.merge({"a", "b", "c"}, {}, function() return true end)
-  print(table.concat(r, ","))
+# Helpers for the snippets below.
+#
+# `settle(watch)` waits for all answers. `SLOW` is a folder on a mount that does not
+# answer: the helper process gets nothing about files in it until `open_gate()`, and
+# any look at them from the editor itself is recorded in
+# `looked`, whichever function does it.
+# shellcheck disable=SC2016 # Lua
+prelude='
+-- Not through HOME of the shell: the `nvim` on PATH can be a launcher that needs it.
+vim.env.HOME = vim.env.TEST_HOME
+local recent = require("nvim_workspace.core.recent")
+local home = require("nvim_workspace.core.workspace").default_root()
+local function settle(watch)
+  assert(vim.wait(20000, function()
+    return next(watch.checker.waiting) == nil and not watch.scheduled
+  end, 5), "no answer from the helper")
+  return watch
+end
+local function names(watch)
+  local tails = {}
+  for _, name in ipairs(watch.paths) do
+    -- Not with vim.fs, which calls a function that `looked` records.
+    tails[#tails + 1] = name:match("[^/]*$")
+  end
+  return table.concat(tails, ",")
+end
+local looked = {}
+local SLOW = vim.env.SLOW
+local function open_gate()
+  assert(vim.uv.fs_open(vim.env.SLOW_GATE, "r+", 0))
+end
+if SLOW then
+  local checker = require("nvim_workspace.core.checker")
+  local command = checker.command()
+  table.insert(command, 2, "--cmd")
+  table.insert(command, 3, "luafile " .. vim.env.SLOW_WORKER)
+  checker.command = function()
+    return vim.deepcopy(command)
+  end
+  local function watch_calls(from, calls)
+    for _, call in ipairs(calls) do
+      local original = from[call]
+      from[call] = function(path, ...)
+        if type(path) == "string" and path:find(SLOW, 1, true) then
+          looked[#looked + 1] = call
+        end
+        return original(path, ...)
+      end
+    end
+  end
+  watch_calls(require("nvim_workspace.core.uv"), {
+    "fs_stat", "fs_lstat", "fs_realpath", "fs_access", "fs_open", "fs_scandir", "fs_readlink",
+  })
+  watch_calls(vim.fn, {
+    "expand", "fnamemodify", "filereadable", "isdirectory", "resolve", "glob", "getftype", "readfile",
+  })
+end
+'
+
+_recent_lua() {
+  _nvim_lua "$prelude$1" "${2:-}"
+}
+
+slow_dir=$(_realpath "$(_tmpdir)")
+export SLOW_WORKER="$slow_dir/worker.lua" SLOW_GATE="$slow_dir/gate"
+# With io_uring, which some versions of libuv use, opening the pipe below never waits.
+export UV_USE_IO_URING=0
+# A pipe that nobody writes to holds each look at such a file, and a thread with it,
+# as a dead mount does.
+mkfifo "$SLOW_GATE"
+cat >"$SLOW_WORKER" <<'LUA'
+local uv, slow, gate = vim.uv, vim.env.SLOW, vim.env.SLOW_GATE
+local fs_open = uv.fs_open
+for _, call in ipairs({ "fs_stat", "fs_realpath", "fs_open" }) do
+  local original = uv[call]
+  uv[call] = function(path, ...)
+    local arguments = { path, ... }
+    if not (type(path) == "string" and path:find(slow, 1, true)) then
+      return original(path, ...)
+    end
+    fs_open(gate, "r", 0, function(_, fd)
+      uv.fs_close(fd)
+      original(unpack(arguments))
+    end)
+  end
+end
+LUA
+
+echo "=== recent: order ==="
+
+files=$(_realpath "$(_tmpdir)")
+_set_fixture_paths files="$files"
+touch "$files"/{a,b,c,d,e}
+
+result=$(TEST_HOME=$files _recent_lua '
+  vim.v.oldfiles = { home .. "/c", home .. "/b", home .. "/gone", home .. "/d", home .. "/c" }
+  for _, name in ipairs({ "a", "b", "a" }) do
+    vim.cmd.edit(home .. "/" .. name)
+  end
+  local watch = recent.watch(home, function() end)
+  print(names(watch))
+  print(names(settle(watch)))
+  watch:close()
 ')
-_assert_eq "session only: preserves order" "a,b,c" "$result"
+expected="$(printf 'a,b,c,gone,d\na,b,c,d')"
+_assert_eq "order: session first, then older files, once each; a missing one vanishes later" \
+  "$expected" "$result"
 
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local r = recent.merge({"a", "b", "a"}, {}, function() return true end)
-  print(table.concat(r, ","))
-')
-_assert_eq "session dedup: removes duplicate" "a,b" "$result"
-
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local r = recent.merge({"a", "b"}, {"c", "b", "d"}, function() return true end)
-  print(table.concat(r, ","))
-')
-_assert_eq "merge: session first, oldfiles appended, deduped" "a,b,c,d" "$result"
-
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local r = recent.merge({}, {"exists", "gone", "also_exists"}, function(f)
-    return f ~= "gone"
+result=$(TEST_HOME=$files _recent_lua '
+  local shown = {}
+  vim.v.oldfiles = { home .. "/gone", home .. "/a" }
+  local watch = recent.watch(home, function(changed, new_list)
+    shown[#shown + 1] = new_list and names(changed) or nil
   end)
-  print(table.concat(r, ","))
+  settle(watch)
+  watch:close()
+  -- Same files, nothing new to say: this list is right at once.
+  local again = recent.watch(home, function(changed, new_list)
+    shown[#shown + 1] = new_list and "again " .. names(changed) or nil
+  end)
+  print(names(again))
+  settle(again)
+  again:close()
+  print(table.concat(shown, ";"))
 ')
-_assert_eq "merge: exists_fn filters oldfiles" "exists,also_exists" "$result"
+_assert_eq "order: tells a picker only what changes, and remembers it" "$(printf 'a\na')" "$result"
 
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local session = {}
-  for i = 1, 3 do session[i] = "s" .. i end
+result=$(TEST_HOME=$files _recent_lua '
+  vim.v.oldfiles = { home .. "/late" }
+  settle(recent.watch(home, function() end)):close()
+  vim.fn.writefile({}, home .. "/late")
+  vim.cmd.edit(home .. "/a")
+  local watch = recent.watch(home, function() end)
+  print(names(watch))
+  print(names(settle(watch)))
+  watch:close()
+')
+_assert_eq "order: a file that exists again comes back" "$(printf 'a\na,late')" "$result"
+
+result=$(TEST_HOME=$files _recent_lua '
+  vim.fn.mkdir(home .. "/many")
   local old = {}
-  for i = 1, 10 do old[i] = "o" .. i end
-  local r = recent.merge(session, old, function() return true end, 5)
-  print(#r)
+  for i = 1, 130 do
+    old[i] = home .. "/many/" .. i
+    if i % 4 ~= 0 then
+      vim.fn.writefile({}, old[i])
+    end
+  end
+  vim.v.oldfiles = old
+  local watch = recent.watch(home, function() end)
+  print(#watch.paths)
+  settle(watch)
+  print(#watch.paths, vim.fs.basename(watch.paths[#watch.paths]))
+  watch:close()
 ')
-_assert_eq "merge: cap limits total" "5" "$result"
+_assert_eq "order: missing files leave room for older ones, up to the limit" \
+  "$(printf '100\n98 130')" "$result"
 
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local session = {}
-  for i = 1, 10 do session[i] = "s" .. i end
-  local r = recent.merge(session, {"o1"}, function() return true end, 5)
-  print(#r)
+result=$(TEST_HOME=$files _recent_lua '
+  vim.v.oldfiles = {}
+  local watch = settle(recent.watch(home, function() end))
+  print(#watch.paths, #watch:confirmed())
+  watch:close()
 ')
-_assert_eq "merge: session exceeds cap while oldfiles are capped" "10" "$result"
+_assert_eq "order: nothing remembered" "0 0" "$result"
 
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  local r = recent.merge({}, {}, function() return true end)
-  print(#r)
+result=$(TEST_HOME=$files _recent_lua '
+  for i = 1, 205 do
+    vim.cmd.edit(home .. "/session-" .. i .. ".lua")
+  end
+  local watch = settle(recent.watch(home, function() end))
+  print(#watch.paths, vim.fs.basename(watch.paths[1]))
+  print(tostring(watch.set[home .. "/session-5.lua"]), tostring(watch.set[home .. "/session-6.lua"]))
+  watch:close()
 ')
-_assert_eq "merge: empty inputs" "0" "$result"
+_assert_eq "order: the files of a session are bounded" \
+  "$(printf '200 session-205.lua\nnil true')" "$result"
 
 echo ""
-echo "=== recent: get ==="
+echo "=== recent: where files belong ==="
 
-tmp_a=$(_tmpdir)/a.lua
-tmp_b=$(_tmpdir)/b.lua
-_set_fixture_paths tmp_a="$tmp_a" tmp_b="$tmp_b"
-touch "$tmp_a" "$tmp_b"
+place=$(_realpath "$(_tmpdir)")
+mkdir -p "$place/home/repo/.git" "$place/disk/project" "$place/disk/other"
+touch "$place/home/in-home" "$place/home/repo/.git/config" "$place/home/repo/inside" \
+  "$place/disk/project/linked" "$place/disk/other/outside"
+ln -s "$place/disk/project" "$place/home/project"
+_set_fixture_paths place="$place"
 
-result=$(_nvim_lua "
-  local recent = require('nvim_workspace.core.recent')
-  vim.v.oldfiles = {fixture_paths.tmp_a, fixture_paths.tmp_b, '/nonexistent/file.lua'}
-  local results, seen = recent.get()
-  print(#results)
-  print(tostring(seen[fixture_paths.tmp_a]))
-  print(tostring(seen['/nonexistent/file.lua']))
-")
-expected="$(printf '2\ntrue\nnil')"
-_assert_eq "get: returns existing oldfiles, filters missing" "$expected" "$result"
-
-result=$(_nvim_lua "
-  local recent = require('nvim_workspace.core.recent')
-  vim.v.oldfiles = {fixture_paths.tmp_a}
-  local r1 = recent.get()
-  local r2 = recent.get()
-  print(tostring(r1 == r2))
-")
-_assert_eq "get: second call returns cached table" "true" "$result"
-
-result=$(_nvim_lua "
-  local recent = require('nvim_workspace.core.recent')
-  vim.v.oldfiles = {fixture_paths.tmp_a}
-  local results, seen = recent.get()
-  print(type(results))
-  print(type(seen))
-  print(results[1] == fixture_paths.tmp_a)
-  print(seen[fixture_paths.tmp_a] == true)
-")
-expected="$(printf 'table\ntable\ntrue\ntrue')"
-_assert_eq "get: returns list and set" "$expected" "$result"
-
-result=$(_nvim_lua '
-  local recent = require("nvim_workspace.core.recent")
-  vim.v.oldfiles = {}
-  local results = recent.get()
-  print(#results)
-')
-_assert_eq "get: empty oldfiles returns empty list" "0" "$result"
-
-cap_tmp=$(_tmpdir)
-_set_fixture_paths cap_tmp="$cap_tmp"
-for i in $(seq 1 205); do
-  printf 'print("%s")\n' "$i" >"$cap_tmp/file-$i.lua"
-done
-
-result=$(_nvim_lua "
-  local recent = require('nvim_workspace.core.recent')
-  vim.v.oldfiles = {}
-  for i = 1, 205 do
-    vim.cmd('edit ' .. vim.fn.fnameescape(fixture_paths.cap_tmp .. '/file-' .. i .. '.lua'))
+result=$(TEST_HOME=$place/home _recent_lua '
+  local place = fixture_paths.place
+  vim.v.oldfiles = {
+    place .. "/disk/other/outside", place .. "/disk/project/linked", home .. "/in-home",
+    home .. "/project/linked", home .. "/repo/.git/config", home .. "/repo/inside",
+  }
+  local function show(root)
+    local watch = recent.watch(root, function() end)
+    local first = table.concat(watch.paths, " ")
+    settle(watch)
+    local text = first .. " | " .. table.concat(watch.paths, " ")
+    print((text:gsub(vim.pesc(place), "")))
+    watch:close()
   end
-  local results, seen = recent.get()
-  print(#results)
-  print(results[1]:match('file%-205%.lua') ~= nil)
-  print(tostring(seen[fixture_paths.cap_tmp .. '/file-1.lua']))
-")
-expected="$(printf '200\ntrue\nnil')"
-_assert_eq "get: session MRU is bounded for large buffer sets" "$expected" "$result"
+  show(home)
+  show(home .. "/repo")
+  show(place .. "/disk")
+')
+expected="$(printf '%s\n' \
+  "/home/in-home /home/project/linked /home/repo/inside | /home/project/linked /home/in-home /home/repo/inside" \
+  "/home/repo/inside | /home/repo/inside" \
+  "/disk/other/outside /disk/project/linked | /disk/other/outside /disk/project/linked")"
+_assert_eq "place: names and folders are the same as for one that asks the disk first" \
+  "$expected" "$result"
+
+# Three names for the same folder: the choice does not depend on which answers first.
+same=$(_realpath "$(_tmpdir)")
+mkdir "$same/home" "$same/project"
+touch "$same/project/file"
+for name in zlias alias2 project; do ln -s "$same/project" "$same/home/$name"; done
+_set_fixture_paths same="$same"
+result=$(TEST_HOME=$same/home _recent_lua '
+  local file = fixture_paths.same .. "/project/file"
+  vim.v.oldfiles = { file }
+  local expected = require("nvim_workspace.core.workspace").visible_path(home, file)
+  for i = 1, 15 do
+    local watch = settle(recent.watch(home, function() end))
+    if watch.paths[#watch.paths] ~= expected then
+      print(i, watch.paths[#watch.paths], expected)
+    end
+    watch:close()
+    -- Ask again the next time.
+    vim.cmd.edit(home .. "/other")
+    vim.cmd.bwipeout()
+  end
+  print(vim.startswith(expected, home .. "/"))
+')
+_assert_eq "place: several links to one folder give the same name every time" "true" "$result"
+
+# What the helper does with an answer comes late, as on a busy machine, while more
+# questions arrive.
+cat >"$slow_dir/late.lua" <<'LUA'
+local schedule = vim.schedule
+vim.schedule = function(work)
+  -- Some builds of LuaJIT name the main thread too, and say so.
+  local thread, is_main = coroutine.running()
+  if thread and not is_main then
+    vim.defer_fn(work, 300)
+  else
+    schedule(work)
+  end
+end
+LUA
+result=$(TEST_HOME=$place/home LATE=$slow_dir/late.lua _recent_lua '
+  local checker = require("nvim_workspace.core.checker")
+  local command = checker.command()
+  table.insert(command, 2, "--cmd")
+  table.insert(command, 3, "luafile " .. vim.env.LATE)
+  checker.command = function() return command end
+  local helper = checker.start()
+  local last, open, asked = {}, 0, 0
+  local function ask()
+    asked, open = asked + 1, open + 1
+    helper:ask({ op = "path", root = home, path = fixture_paths.place .. "/disk/project/linked" }, function(answer)
+      if not answer.more then
+        last[answer.visible or "none"] = true
+        open = open - 1
+      end
+    end)
+  end
+  repeat
+    ask()
+    vim.wait(20)
+  until asked == 15
+  assert(vim.wait(20000, function() return open == 0 end, 5), "no answer")
+  helper:close()
+  print((table.concat(vim.tbl_keys(last), " "):gsub(vim.pesc(home), "")))
+')
+_assert_eq "place: no final answer before the last link counts" "/project/linked" "$result"
+
+odd=$(_realpath "$(_tmpdir)")
+touch "$odd/$(printf 'new\nline')" "$odd/ space \"quote\" 'x' \\back"
+result=$(TEST_HOME=$odd _recent_lua '
+  vim.v.oldfiles = { home .. "/new\nline", home .. "/ space \"quote\" " .. string.char(39) .. "x" .. string.char(39) .. " \\back", home .. "/no\nne" }
+  local watch = settle(recent.watch(home, function() end))
+  print(#watch.paths, #watch:confirmed())
+  watch:close()
+')
+_assert_eq "place: odd file names" "2 2" "$result"
+
+echo ""
+echo "=== recent: a file that does not answer ==="
+
+slow=$(_realpath "$(_tmpdir)")
+mkdir "$slow/mount"
+touch "$slow/fast" "$slow/mount/file"
+
+result=$(TEST_HOME=$slow SLOW=$slow/mount _recent_lua '
+  local changes = 0
+  vim.v.oldfiles = { SLOW .. "/file", SLOW .. "/gone", home .. "/fast", home .. "/fast-gone" }
+  local watch = recent.watch(home, function() changes = changes + 1 end)
+  print(names(watch))
+  -- The others do not wait for it.
+  assert(vim.wait(20000, function() return changes > 0 end, 5))
+  assert(vim.wait(20000, function() return #vim.tbl_keys(watch.checker.waiting) == 2 end, 5))
+  vim.wait(20)
+  print(names(watch), #watch:confirmed())
+  local read
+  watch:prepare(SLOW .. "/file", function(found) read = found end)
+  open_gate()
+  settle(watch)
+  print(names(watch), #watch:confirmed(), read)
+  watch:close()
+  print("looked: " .. table.concat(looked, " "))
+')
+_assert_eq "slow: shown at once, others are checked, and only the helper looks at it" \
+  "$(printf 'file,gone,fast,fast-gone\nfile,gone,fast 1\nfile,fast 2 true\nlooked: ')" "$result"
+
+outside=$(_realpath "$(_tmpdir)")
+mkdir "$outside/real"
+touch "$outside/real/linked" "$outside/plain"
+# The first link does not answer, the second one does.
+ln -s "$slow/mount" "$slow/mount-link"
+ln -s "$outside/real" "$slow/work"
+_set_fixture_paths outside="$outside"
+result=$(TEST_HOME=$slow SLOW=$slow/mount _recent_lua '
+  local outside = fixture_paths.outside
+  vim.v.oldfiles = { outside .. "/real/linked", outside .. "/real/gone", outside .. "/plain", home .. "/fast" }
+  local watch = recent.watch(home, function() end)
+  print(names(watch))
+  assert(vim.wait(20000, function() return #watch.paths == 2 and #watch:confirmed() == 2 end, 5))
+  print((table.concat(watch.paths, " "):gsub(vim.pesc(home), "")))
+  open_gate()
+  settle(watch)
+  print((table.concat(watch.paths, " "):gsub(vim.pesc(home), "")))
+  watch:close()
+  print("looked: " .. table.concat(looked, " "))
+')
+rm -f "$slow/mount-link" "$slow/work"
+_assert_eq "slow: a link in HOME that does not answer keeps nothing else back" \
+  "$(printf 'fast\n/work/linked /fast\n/work/linked /fast\nlooked: ')" "$result"
+
+result=$(TEST_HOME=$slow SLOW=$slow/mount _recent_lua '
+  local old = {}
+  for i = 1, 90 do
+    old[i] = SLOW .. "/folder-" .. (i % 45) .. "/" .. i
+  end
+  -- A healthy neighbour of the folder that does not answer.
+  old[91] = home .. "/fast"
+  vim.v.oldfiles = old
+  local watch = recent.watch(home, function() end)
+  assert(vim.wait(20000, function() return #watch:confirmed() == 1 end, 5), "no answer")
+  local read
+  watch:prepare(home .. "/fast", function(found) read = found end)
+  assert(vim.wait(20000, function() return read end, 5), "nothing read")
+  print(#watch.paths, vim.fs.basename(watch:confirmed()[1]))
+  watch:close()
+')
+_assert_eq "slow: many such files leave room for the others and for the preview" "91 fast" "$result"
+
+store=$slow/recent.json
+result=$(TEST_HOME=$slow SLOW=$slow/mount _recent_lua '
+  vim.v.oldfiles = { SLOW .. "/file" }
+  vim.cmd.edit(home .. "/fast")
+  local watch = recent.watch(home, function() end)
+  vim.api.nvim_create_autocmd("VimLeave", {
+    callback = function()
+      io.stdout:write("looked: " .. table.concat(looked, " ") .. "\n")
+    end,
+  })
+  io.stdout:write(watch.checker.gone and "gone\n" or "running\n")
+' "$store")
+_assert_eq "slow: quitting with an open question neither waits nor looks" \
+  "$(printf 'running\nlooked: ')" "$result"
+
+echo ""
+echo "=== recent: the helper ==="
+
+result=$(TEST_HOME=$files _recent_lua '
+  vim.v.oldfiles = { home .. "/a", home .. "/gone" }
+  require("nvim_workspace.core.checker").command = function() return { home .. "/no-such-program" } end
+  local watch = settle(recent.watch(home, function() end))
+  print(names(watch), #watch:confirmed())
+  local found
+  watch:prepare(home .. "/a", function(exists) found = exists end)
+  vim.wait(20000, function() return found ~= nil end, 5)
+  print(found)
+  watch:close()
+')
+_assert_eq "helper: without one, all remembered files stay and can be used" \
+  "$(printf 'a,gone 2\ntrue')" "$result"
+
+# shellcheck disable=SC2016 # Lua
+result=$(TEST_HOME=$slow SLOW=$slow/mount _recent_lua '
+  local uv = require("nvim_workspace.core.uv")
+  local spawn, pids = uv.spawn, {}
+  uv.spawn = function(program, options, on_exit)
+    assert(options.detached, "the end of the terminal would reach the helper")
+    local process, pid = spawn(program, options, on_exit)
+    pids[#pids + 1] = pid
+    return process, pid
+  end
+  -- Not with uv.walk: older versions abort on the handles of the editor itself. And only
+  -- those of the checker: in newer ones, vim.wait has a timer of its own.
+  local handles = {}
+  for _, call in ipairs({ "spawn", "new_pipe", "new_timer" }) do
+    local original = uv[call]
+    uv[call] = function(...)
+      local handle, second = original(...)
+      if debug.getinfo(2, "S").source:find("/checker.lua", 1, true) then
+        handles[#handles + 1] = handle
+      end
+      return handle, second
+    end
+  end
+  local function all_closed()
+    for _, handle in ipairs(handles) do
+      if not handle:is_closing() then
+        return false
+      end
+    end
+    return #handles >= 6
+  end
+  vim.v.oldfiles = { SLOW .. "/file" }
+  local watch = recent.watch(home, function() end)
+  watch:prepare(home .. "/fast", function() watch.ready = true end)
+  vim.wait(20000, function() return watch.ready end, 5)
+  uv.kill(pids[1], "sigkill")
+  settle(watch)
+  print(names(watch), watch.checker.gone)
+  watch:close()
+  -- Closing ends one that is still waiting for an answer.
+  local second = recent.watch(home, function() end)
+  second:prepare(home .. "/fast", function() second.ready = true end)
+  vim.wait(20000, function() return second.ready end, 5)
+  second:close()
+  print((vim.wait(20000, function() return not uv.kill(pids[2], 0) end, 5)))
+  print((vim.wait(20000, all_closed, 5)))
+  -- As after `:Telescope resume`.
+  local again
+  second:prepare(home .. "/fast", function(found) again = found end)
+  vim.wait(20000, function() return again end, 5)
+  print(again)
+')
+_assert_eq "helper: its death loses no file, and closing leaves none behind" \
+  "$(printf 'file true\ntrue\ntrue\ntrue')" "$result"
+
+result=$(TEST_HOME=$files _recent_lua '
+  vim.v.oldfiles = { home .. "/a" }
+  local dir = home .. "/tmp"
+  vim.fn.mkdir(dir)
+  vim.env.TMPDIR, vim.env.XDG_RUNTIME_DIR = dir, dir
+  settle(recent.watch(home, function() end)):close()
+  local left = {}
+  for name, kind in vim.fs.dir(dir, { depth = 5 }) do
+    -- The folder that all editors of a user share stays.
+    if kind ~= "directory" or name:find("/", 1, true) then
+      left[#left + 1] = name
+    end
+  end
+  print(#left, table.concat(left, " "))
+')
+_assert_eq "helper: it leaves no file behind" "0 " "$result"
+
+# shellcheck disable=SC2016 # Lua
+result=$(TEST_HOME=$files _recent_lua '
+  local command = require("nvim_workspace.core.checker").command
+  vim.fn.exepath = function(name) return "/found/" .. name end
+  vim.env.TERMUX_EXEC__PROC_SELF_EXE = nil
+  print(command("/usr/bin/nvim")[1])
+  print(command("/apex/com.android.runtime/bin/linker64")[1])
+  vim.env.TERMUX_EXEC__PROC_SELF_EXE = "/termux/bin/nvim"
+  print(command("/usr/bin/nvim")[1])
+  print(command("/system/bin/linker")[1])
+')
+_assert_eq "helper: it is the editor, also where the system linker runs that" \
+  "$(printf '/usr/bin/nvim\n/found/nvim\n/usr/bin/nvim\n/termux/bin/nvim')" "$result"
+
+# One that has ended counts, too: in some containers nothing collects it.
+_runs() {
+  local state
+  state=$(cat "/proc/$1/stat" 2>/dev/null) || return
+  state=${state##*) }
+  [[ "$state" != [ZX]* ]]
+}
+
+if [[ "$(uname -s)" == Linux ]]; then
+  result=$(TEST_HOME=$files _recent_lua '
+    vim.v.oldfiles = { home .. "/a" }
+    local uv = require("nvim_workspace.core.uv")
+    local spawn = uv.spawn
+    uv.spawn = function(...)
+      local process, pid = spawn(...)
+      io.stdout:write(pid)
+      return process, pid
+    end
+    recent.watch(home, function() end)
+  ')
+  for ((i = 0; i < 1000; i++)); do
+    _runs "$result" || break
+    sleep 0.02
+  done
+  _assert_eq "helper: it ends with an editor that did not close it" "gone" \
+    "$(_runs "$result" && echo running || echo gone)"
+fi
+
+echo ""
+echo "=== recent: saved list ==="
 
 persist_tmp=$(_realpath "$(_tmpdir)")
 persist_a=$persist_tmp/a.lua
@@ -155,26 +540,108 @@ _nvim_lua "
   vim.cmd('bdelete ' .. vim.fn.fnameescape(fixture_paths.persist_b))
 " "$persist_store" >/dev/null
 
-result=$(_nvim_lua "
-  local recent = require('nvim_workspace.core.recent')
-  vim.v.oldfiles = {fixture_paths.persist_a}
-  local results, seen = recent.get()
-  print(tostring(seen[fixture_paths.persist_b]))
-" "$persist_store")
-_assert_eq "get: plugin recent keeps deleted buffers across sessions" "true" "$result"
+result=$(TEST_HOME=$persist_tmp _recent_lua '
+  vim.v.oldfiles = { fixture_paths.persist_a }
+  local watch = settle(recent.watch(home, function() end))
+  print(watch.set[fixture_paths.persist_b])
+  watch:close()
+' "$persist_store")
+_assert_eq "saved: plugin recent keeps deleted buffers across sessions" "true" "$result"
 
 missing_persist=$persist_tmp/missing.lua
 _set_fixture_paths missing_persist="$missing_persist"
 python3 -c 'import json, sys; print(json.dumps({"version": 1, "files": sys.argv[1:]}))' \
   "$missing_persist" "$persist_a" >"$persist_store"
 
-result=$(_nvim_lua "
-  local recent = require('nvim_workspace.core.recent')
+result=$(TEST_HOME=$persist_tmp _recent_lua '
+  vim.v.oldfiles = { home .. "/old-gone" }
+  vim.cmd.edit(home .. "/b.lua")
+  local watch = recent.watch(home, function() end)
+  print(names(watch))
+  print(names(settle(watch)))
+  watch:close()
+' "$persist_store")
+_assert_eq "saved: missing files vanish from the list" \
+  "$(printf 'b.lua,missing.lua,a.lua,old-gone\nb.lua,a.lua')" "$result"
+
+stored() {
+  python3 -c 'import json, os, sys
+d = json.load(open(sys.argv[1]))
+print(d["version"], *(" ".join(map(os.path.basename, d[k])) for k in ("files", "missing")), sep="|")' "$1"
+}
+_assert_eq "saved: the list has the files that exist, and remembers which do not" \
+  "1|b.lua a.lua|missing.lua old-gone" "$(stored "$persist_store")"
+
+result=$(TEST_HOME=$persist_tmp _recent_lua '
+  vim.v.oldfiles = { home .. "/old-gone", home .. "/a.lua" }
+  local watch = recent.watch(home, function() end)
+  print(names(watch))
+  watch:close()
+' "$persist_store")
+_assert_eq "saved: the next editor leaves those out at once" "b.lua,a.lua" "$result"
+
+result=$(
+  TEST_HOME=$place/home _recent_lua '
+  vim.v.oldfiles = { fixture_paths.place .. "/disk/project/linked" }
+  vim.cmd.edit(home .. "/in-home")
+  settle(recent.watch(home, function() end)):close()
+' "$place/recent.json"
+  TEST_HOME=$place/home _recent_lua '
+  vim.v.oldfiles = { fixture_paths.place .. "/disk/project/linked" }
+  local watch = recent.watch(home, function() end)
+  print(names(watch))
+  watch:close()
+' "$place/recent.json"
+)
+_assert_eq "saved: the next editor knows the shorter name of a linked file" "in-home,linked" "$result"
+
+TEST_HOME=$persist_tmp _recent_lua '
   vim.v.oldfiles = {}
-  local results, seen = recent.get()
-  print(#results)
-  print(tostring(seen[fixture_paths.missing_persist]))
-  print(tostring(seen[fixture_paths.persist_a]))
-" "$persist_store")
-expected="$(printf '1\nnil\ntrue')"
-_assert_eq "get: plugin recent filters missing persisted files" "$expected" "$result"
+  vim.cmd.edit(home .. "/never-written.lua")
+  vim.cmd.edit(home .. "/written.lua")
+  vim.cmd("silent write")
+  vim.cmd.edit(home .. "/a.lua")
+' "$persist_store"
+_assert_eq "saved: a new buffer counts once it is written" \
+  "1|a.lua written.lua b.lua|" "$(stored "$persist_store")"
+
+printf '{"version":1,"files":["%s"]}\n' "$persist_a" >"$persist_store"
+result=$(TEST_HOME=$persist_tmp _recent_lua '
+  vim.v.oldfiles = { home .. "/old-gone" }
+  settle(recent.watch(home, function() end)):close()
+  -- Another editor saves its order while this one has only looked at the list.
+  local other = { version = 1, files = { home .. "/written.lua", fixture_paths.persist_a } }
+  vim.fn.writefile({ vim.json.encode(other) }, vim.env.NVIM_WORKSPACE_RECENT_FILE)
+' "$persist_store")
+_assert_eq "saved: an editor that opened no file keeps the order of another one" \
+  "1|written.lua a.lua|old-gone" "$(stored "$persist_store")"
+
+result=$(TEST_HOME=$persist_tmp _recent_lua '
+  vim.v.oldfiles = { home .. "/old-gone" }
+  settle(recent.watch(home, function() end)):close()
+  vim.fn.writefile({}, vim.env.NVIM_WORKSPACE_RECENT_FILE)
+' "$persist_store")
+_assert_eq "saved: it also keeps the list when another one is just writing it" \
+  "1|written.lua a.lua|old-gone" "$(stored "$persist_store")"
+
+touch "$persist_tmp/switched"
+TEST_HOME=$persist_tmp _recent_lua '
+  vim.v.oldfiles = {}
+  vim.cmd.edit(home .. "/switched")
+  vim.fn.delete(home .. "/switched")
+  settle(recent.watch(home, function() end)):close()
+' "$persist_store"
+_assert_eq "saved: a file of this session that is gone for a while stays in the list" \
+  "1|switched written.lua a.lua|switched" "$(stored "$persist_store")"
+
+for broken in '' 'no json' '[]' '{"version":1,"files":"x","missing":3,"names":[1]}' \
+  '{"version":1,"files":[1,null,"","'"$persist_a"'"],"missing":[2],"names":{"x":4}}'; do
+  printf '%s\n' "$broken" >"$persist_store"
+  result=$(TEST_HOME=$persist_tmp _recent_lua '
+    vim.v.oldfiles = { fixture_paths.persist_a }
+    local watch = settle(recent.watch(home, function() end))
+    print(names(watch))
+    watch:close()
+  ' "$persist_store")
+  _assert_eq "saved: a damaged file is no obstacle: ${broken:0:30}" "a.lua" "$result"
+done

@@ -61,33 +61,37 @@ local function load_home_aliases()
     return home_aliases
   end
 
-  home_aliases = {}
+  local entries = {}
   local scan = uv.fs_scandir(home)
-  if not scan then
-    return home_aliases
-  end
-
-  while true do
+  while scan do
     local name = uv.fs_scandir_next(scan)
     if not name then
       break
     end
-    local visible = home .. "/" .. name
-    local real = uv.fs_realpath(visible)
-    if real then
-      real = strip_trailing_slash(real)
-      -- Prefer user-facing symlinks such as ~/repo over canonical mount paths,
-      -- but only when the HOME entry actually resolves somewhere else.
-      if real ~= visible then
-        home_aliases[#home_aliases + 1] = { visible = visible, canonical = real }
-      end
+    entries[#entries + 1] = { name = name, real = uv.fs_realpath(home .. "/" .. name) }
+  end
+  M.set_home_aliases(entries)
+  return home_aliases
+end
+
+-- Set the aliases from the entries of HOME, each with where it leads. A caller that
+-- finds out by itself keeps the scan above from happening. The order of the entries
+-- decides between two links to the same place.
+function M.set_home_aliases(entries)
+  home_aliases = {}
+  for _, entry in ipairs(entries) do
+    local visible = home .. "/" .. entry.name
+    local real = entry.real and strip_trailing_slash(entry.real)
+    -- Prefer user-facing symlinks such as ~/repo over canonical mount paths,
+    -- but only when the HOME entry actually resolves somewhere else.
+    if real and real ~= visible then
+      home_aliases[#home_aliases + 1] = { visible = visible, canonical = real }
     end
   end
 
   table.sort(home_aliases, function(a, b)
     return #a.canonical > #b.canonical
   end)
-  return home_aliases
 end
 
 -- A new file has no realpath, but its existing parent can still be a symlink.
@@ -184,11 +188,16 @@ end
 -- Best-effort current workspace directory. Falls back to nvim's cwd for UI
 -- contexts such as pickers where a non-file buffer still needs a default.
 function M.current_buffer_dir()
-  local dir = M.current_file_dir()
-  if dir then
-    return dir
+  return M.later_buffer_dir()()
+end
+
+-- Return a function for the current_buffer_dir() of this moment. Its file can be on
+-- a slow mount, so ask only when somebody needs the answer.
+function M.later_buffer_dir()
+  local name, cwd = current_file_name(), uv.cwd()
+  return function()
+    return name and file_dir(name) or M.normalize(home_visible_path(cwd or home))
   end
-  return M.normalize(home_visible_path(uv.cwd() or home))
 end
 
 -- True when path is under root, accepting either visible or canonical forms.

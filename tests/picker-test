@@ -43,8 +43,10 @@ result=$(_nvim_lua '
     normalize = function(path)
       return path
     end,
-    current_buffer_dir = function()
-      return "/home/me/repo/src"
+    later_buffer_dir = function()
+      return function()
+        return "/home/me/repo/src"
+      end
     end,
     find_repo_root = function()
       probes = probes + 1
@@ -58,7 +60,7 @@ result=$(_nvim_lua '
   local scope = require("nvim_workspace.picker.scope")
   local root, context_root = scope.resolve_root({})
   print(root)
-  print(context_root)
+  print(context_root())
   print(probes)
 ')
 expected="$(printf '/home/me\n/home/me/repo/src\n0')"
@@ -585,12 +587,9 @@ result=$(_nvim_lua '
     },
   }
   package.loaded["nvim_workspace.picker.files"] = nil
-  local uv = require("nvim_workspace.core.uv")
-  local real_fs_stat = uv.fs_stat
-  uv.fs_stat = function(path, callback)
+  local previewer = require("nvim_workspace.picker.files").file_previewer(function(path, callback)
     callbacks[path] = callback
-  end
-  local previewer = require("nvim_workspace.picker.files").file_previewer()
+  end)
   local preview_buf = vim.api.nvim_create_buf(false, true)
   local preview_win = vim.api.nvim_open_win(preview_buf, false, {
     relative = "editor", row = 1, col = 1, width = 20, height = 4,
@@ -598,17 +597,18 @@ result=$(_nvim_lua '
   local status = { layout = { preview = { winid = preview_win } } }
   previewer:preview({ value = "/indexed/first.lua" }, status)
   previewer:preview({ value = "/indexed/latest.lua" }, status)
-  callbacks["/indexed/latest.lua"](nil, { type = "file" })
-  callbacks["/indexed/first.lua"](nil, { type = "file" })
+  callbacks["/indexed/latest.lua"](true)
+  callbacks["/indexed/first.lua"](true)
   vim.wait(100, function() return #previewed == 3 end)
   previewer:preview({ value = "relative.lua", cwd = "/repo" }, status)
-  callbacks["/repo/relative.lua"](nil, { type = "file" })
+  callbacks["/repo/relative.lua"](true)
   vim.wait(100, function() return #previewed == 5 end)
+  previewer:preview({ value = "/indexed/gone.lua" }, status)
+  callbacks["/indexed/gone.lua"](false)
   previewer:preview({ value = "/indexed/closing.lua" }, status)
   previewer:teardown()
-  callbacks["/indexed/closing.lua"](nil, { type = "file" })
+  callbacks["/indexed/closing.lua"](true)
   vim.wait(20)
-  uv.fs_stat = real_fs_stat
   print(previewer == configured)
   print(type(configured_opts))
   print(previewer:title())
@@ -616,8 +616,82 @@ result=$(_nvim_lua '
   print(teardowns)
   vim.api.nvim_win_close(preview_win, true)
 ')
-expected="$(printf 'true\ntable\nConfigured preview\nnil,nil,/indexed/latest.lua,nil,relative.lua,nil\n1')"
+expected="$(printf 'true\ntable\nConfigured preview\nnil,nil,/indexed/latest.lua,nil,relative.lua,nil,nil\n1')"
 _assert_eq "file picker preview: preserves configured previewer behind async stale guard" \
+  "$expected" "$result"
+
+result=$(_nvim_lua '
+  local changed
+  local watch = { paths = { "/a", "/gone", "/b" }, set = { ["/a"] = true, ["/gone"] = true, ["/b"] = true } }
+  function watch:close() print("closed") end
+  package.loaded["nvim_workspace.core.recent"] = {
+    watch = function(_, on_change)
+      changed = on_change
+      return watch
+    end,
+  }
+  package.loaded["telescope.config"] = {
+    values = {
+      file_previewer = function() return false end,
+      file_sorter = function() end,
+    },
+  }
+  package.loaded["telescope.finders"] = { new_table = function(spec) return spec end }
+  package.loaded["telescope.make_entry"] = {
+    gen_from_file = function()
+      return function(path) return { value = path } end
+    end,
+  }
+  local marks = {}
+  local multi = {
+    get = function() return vim.list_slice(marks) end,
+    drop = function(_, entry)
+      marks = vim.tbl_filter(function(mark) return mark ~= entry end, marks)
+    end,
+  }
+  local spec
+  local picker = { _multi = multi, selection_strategy = "row" }
+  function picker:_get_prompt() return "xy" end
+  function picker:refresh(finder, opts)
+    self.finder = finder
+    print((table.concat(finder.results, ","):gsub(",[^,]*/found", ",found")), self.selection_strategy, opts.reset_prompt, opts.multi == multi)
+  end
+  local prompt = vim.api.nvim_create_buf(false, true)
+  package.loaded["telescope.pickers"] = {
+    new = function(_, given)
+      spec = given
+      picker.finder = spec.finder
+      return { find = function() spec.attach_mappings(prompt, function() end) end }
+    end,
+  }
+  package.loaded["telescope.actions"] = {}
+  package.loaded["telescope.actions.state"] = { get_current_picker = function() return picker end }
+  local files = require("nvim_workspace.picker.files")
+  files.run_fd = function(_, root, done)
+    done({ stdout = root .. "/found\n" })
+  end
+  files.find()
+  local entry = {}
+  for _, path in ipairs(watch.paths) do entry[path] = picker.finder.entry_maker(path) end
+  marks = { entry["/b"], entry["/gone"] }
+  watch.paths, watch.set = { "/a", "/b" }, { ["/a"] = true, ["/b"] = true }
+  changed(watch, false)
+  changed(watch, true)
+  print(#marks, marks[1] == picker.finder.entry_maker("/b"))
+  -- New text selects as configured again, also when an answer comes before Telescope
+  -- has sorted by it.
+  vim.api.nvim_buf_set_lines(prompt, 0, -1, false, { "x" })
+  print(picker.selection_strategy)
+  changed(watch, true)
+  spec.on_complete[1]()
+  changed(watch, true)
+  -- And so do results that come after such an answer.
+  vim.wait(20000, function() return #picker.finder.results == 3 end, 5)
+  vim.api.nvim_buf_delete(prompt, { force = true })
+  changed(watch, true)
+')
+expected="$(printf '/a,/b follow false true\n1 true\nrow\n/a,/b row false true\n/a,/b follow false true\n/a,/b,found row false false\nclosed')"
+_assert_eq "file picker: a changed recent list keeps the selection, the marks, and the prompt" \
   "$expected" "$result"
 
 result=$(_nvim_lua '
@@ -635,8 +709,10 @@ result=$(_nvim_lua '
     normalize = function(path)
       return path
     end,
-    current_buffer_dir = function()
-      return "/home/me/repo/src"
+    later_buffer_dir = function()
+      return function()
+        return "/home/me/repo/src"
+      end
     end,
     find_repo_root = function()
       probes = probes + 1
@@ -651,7 +727,7 @@ result=$(_nvim_lua '
   local files = require("nvim_workspace.picker.files")
   local root, context_root = files.resolve_root({})
   print(root)
-  print(context_root)
+  print(context_root())
   print(probes)
 ')
 expected="$(printf '/home/me\n/home/me/repo/src\n0')"
@@ -966,11 +1042,28 @@ result=$(_nvim_lua '
     reset = function() end,
     start = function() end,
   }
+  local late
+  local confirmed = { "/home/me/a.lua" }
   package.loaded["nvim_workspace.core.recent"] = {
-    get = function()
-      return {}
+    watch = function(_, on_change)
+      late = on_change
+      return {
+        paths = { "/home/me/a.lua", "/home/me/late.lua" },
+        close = function()
+          print("closed")
+        end,
+        confirmed = function()
+          return confirmed
+        end,
+      }
     end,
   }
+  local searches = {}
+  vim.system = function(command, _, on_exit)
+    searches[#searches + 1] = table.concat(command, " "):match("%-%- (.*)$")
+    on_exit({ stdout = "" })
+    return {}
+  end
   package.loaded["nvim_workspace.core.uv"] = {
     new_timer = function()
       local closed = false
@@ -999,9 +1092,6 @@ result=$(_nvim_lua '
     cancel_handle = function() end,
     current_picker = function()
       return current
-    end,
-    filter_paths = function()
-      return {}, {}
     end,
     is_large_search_root = function()
       return true
@@ -1087,16 +1177,22 @@ result=$(_nvim_lua '
   grep.find()
   attached_on_lines()
   local completed = vim.wait(1000, function()
-    return add_calls == 2 or compat_calls == 2
+    return add_calls == 3 or compat_calls == 3
   end)
   vim.api.nvim_buf_attach = real_buf_attach
+  -- Only what exists for certain is searched, and once: the rest when it answers.
+  confirmed = { "/home/me/a.lua", "/home/me/late.lua" }
+  late()
+  late()
   vim.api.nvim_buf_delete(prompt_bufnr, { force = true })
+  late()
+  print(table.concat(searches, "; "))
   print(completed)
   print(adder_calls)
   print(add_calls)
   print(compat_calls)
 ')
-expected="$(printf 'true\n1\n2\n0')"
+expected="$(printf 'closed\nneedle /home/me/a.lua; needle /home/me/late.lua\ntrue\n1\n3\n0')"
 _assert_eq "grep sources: streamed chunks reuse one query mapper" "$expected" "$result"
 
 result=$(_nvim_lua '

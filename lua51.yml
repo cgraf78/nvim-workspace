@@ -3,11 +3,17 @@ globals:
     any: true
   assert:
     any: true
+  coroutine:
+    any: true
+  debug:
+    any: true
   ipairs:
     any: true
   math:
     any: true
   next:
+    any: true
+  package:
     any: true
   pairs:
     any: true
@@ -16,6 +22,8 @@ globals:
   rawget:
     any: true
   require:
+    any: true
+  setmetatable:
     any: true
   string:
     any: true
