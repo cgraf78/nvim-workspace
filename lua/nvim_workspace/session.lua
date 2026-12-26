@@ -259,6 +259,38 @@ local function stop_save()
   end
 end
 
+-- Run `callback` once no autocommand runs, and return a function that stops waiting, or
+-- nil when it ran at once. One that waits lets others run in the middle of its work, as
+-- a formatter does during `:write`. Saving changes the working directory for a moment,
+-- and Neovim 0.12 then fails to write the file (E212). Before 0.10 it does not tell.
+local function after_autocommands(callback)
+  local function is_free()
+    return vim.fn.exists("*state") == 0 or vim.fn.state("x") == ""
+  end
+  if is_free() then
+    callback()
+    return nil
+  end
+  local timer = assert(uv.new_timer())
+  local function stop()
+    if not timer:is_closing() then
+      timer:stop()
+      timer:close()
+    end
+  end
+  timer:start(
+    50,
+    50,
+    vim.schedule_wrap(function()
+      if not timer:is_closing() and is_free() then
+        stop()
+        callback()
+      end
+    end)
+  )
+  return stop
+end
+
 -- Save like M.save(), but let the editor go on while files and programs take their time.
 -- What does not answer has no session of its own.
 local function save_later()
@@ -269,7 +301,13 @@ local function save_later()
 
   stop_save()
   local paths, cwd, global = files_to_save()
-  stop_saving = require("nvim_workspace.core.ready").ask(paths, function(answered)
+  local function save_aliases(roots)
+    stop_saving = nil
+    if vim.fn.getcwd() == cwd and vim.fn.getcwd(-1, -1) == global then
+      save_in(roots, persistence_plugin)
+    end
+  end
+  local function save(answered)
     stop_saving = nil
     if vim.fn.getcwd() ~= cwd or vim.fn.getcwd(-1, -1) ~= global then
       save_later()
@@ -287,14 +325,21 @@ local function save_later()
     local stop = workspace().in_background(function()
       return file_session_roots(answered)
     end, function(roots)
-      finished, stop_saving = true, nil
-      if vim.fn.getcwd() == cwd and vim.fn.getcwd(-1, -1) == global then
-        save_in(roots, persistence_plugin)
-      end
+      finished = true
+      stop_saving = after_autocommands(function()
+        save_aliases(roots)
+      end)
     end)
     if not finished then
       stop_saving = stop
     end
+  end
+  stop_saving = require("nvim_workspace.core.ready").ask(paths, function(answered)
+    local stop = after_autocommands(function()
+      save(answered)
+    end)
+    -- Without one, `save` has set its own.
+    stop_saving = stop or stop_saving
   end, save_limit_ms)
 end
 
