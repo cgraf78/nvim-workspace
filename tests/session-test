@@ -457,6 +457,46 @@ result=$(_nvim_lua '
 ')
 _assert_eq "session: setup replaces old autocmds and timers" "1" "$result"
 
+write_dir=$(_tmpdir)
+_set_fixture_paths write_dir="$write_dir"
+result=$(_nvim_lua '
+  if vim.fn.exists("*state") == 0 then
+    print("written\nduring=0\nsaved=true")
+    return
+  end
+  local restore = require("nvim_workspace.session")
+  local saves, writing, during = 0, false, 0
+  package.loaded.persistence = {
+    load = function() end,
+    save = function()
+      saves = saves + 1
+      during = during + (writing and 1 or 0)
+    end,
+  }
+
+  vim.cmd.edit(vim.fn.fnameescape(fixture_paths.write_dir .. "/file.txt"))
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "text" })
+  -- A formatter waits like this, for longer than the session save does.
+  vim.api.nvim_create_autocmd("BufWritePre", {
+    callback = function()
+      writing = true
+      vim.wait(100)
+      writing = false
+    end,
+  })
+  restore.setup({ save_debounce_ms = 10 })
+  vim.api.nvim_exec_autocmds("BufAdd", { modeline = false })
+  local ok, err = pcall(vim.cmd, "silent write")
+  print(ok and "written" or err)
+  print("during=" .. during)
+  vim.wait(1000, function()
+    return saves > 0
+  end)
+  print("saved=" .. tostring(saves > 0))
+')
+_assert_eq "session: a save in the middle of a write waits until it is over" \
+  "$(printf 'written\nduring=0\nsaved=true')" "$result"
+
 result=$(_nvim_lua '
   local restore = require("nvim_workspace.session")
   local saves = 0
