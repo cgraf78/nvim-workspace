@@ -81,11 +81,18 @@ function M.is_large_search_root(root)
   return workspace.is_large_repo(root, { search_root = true })
 end
 
+-- Return the search root, and a function for the directory that the user came from.
+-- Only the keys that change the root need that one, and finding it reads the disk.
 function M.resolve_root(opts)
   opts = opts or {}
-  local context_root = workspace.normalize(opts.context_root or workspace.current_buffer_dir())
-  local root = workspace.normalize(opts.root or workspace.default_root())
-  return root, context_root
+  local context = opts.context_root
+  if type(context) ~= "function" then
+    local given, later = context, workspace.later_buffer_dir()
+    context = function()
+      return given and workspace.normalize(given) or later()
+    end
+  end
+  return workspace.normalize(opts.root or workspace.default_root()), context
 end
 
 function M.cancel_handle(handle)
@@ -601,6 +608,15 @@ function M.rg_visibility_args()
   return visibility_args("glob", "--glob")
 end
 
+-- The name of `path` in a picker for the normalized `root` as far as the two names
+-- alone tell, without a look at any file. Nil when they do not.
+function M.lexical_path(root, path)
+  local clean = clean_absolute_path(path)
+  if clean and path_under_root(root, clean) and is_searchable_absolute_path(clean) then
+    return clean
+  end
+end
+
 function M.filter_paths(paths, root)
   local filtered = {}
   local seen = {}
@@ -845,7 +861,7 @@ end
 function M.attach_picker_mappings(prompt_bufnr, map, opts)
   opts = opts or {}
   local actions = require("telescope.actions")
-  local context_root = workspace.normalize(opts.context_root or workspace.current_buffer_dir())
+  local _, context_root = M.resolve_root({ context_root = opts.context_root })
 
   local function open(new_root)
     if opts.open then
@@ -878,13 +894,13 @@ function M.attach_picker_mappings(prompt_bufnr, map, opts)
   end)
 
   map_both("<C-w>", function()
-    reopen(workspace.repo_root(context_root))
+    reopen(workspace.repo_root(context_root()))
   end)
 
   map_both("<C-d>", function()
     actions.close(prompt_bufnr)
     vim.schedule(function()
-      M.prompt_for_root(context_root, open)
+      M.prompt_for_root(context_root(), open)
     end)
   end)
 end

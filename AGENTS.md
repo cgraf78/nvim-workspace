@@ -29,6 +29,11 @@ callbacks.
 - The README's Setup snippet is `examples/lazy.lua` minus its header comment,
   and `tests/examples-test` asserts that file's dependencies, setup options,
   and mappings; change all three together.
+- The pickers and the saving of the recent list never touch a remembered file on the main
+  thread or through libuv's threads, which Neovim waits for at exit. Only the
+  helper process (`core/checker.lua`) does. `tests/recent-test` records any other
+  look at a file on its mount that does not answer. `fnamemodify(path, ":p")` and
+  `expand(path)` also touch the file.
 
 ## Testing
 

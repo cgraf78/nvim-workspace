@@ -91,7 +91,9 @@ function M.resolve_root(opts)
   return scope.resolve_root(opts)
 end
 
-function M.file_previewer()
+-- `prepare(path, callback)` calls back with whether a file exists, once it can be
+-- read without a long wait.
+function M.file_previewer(prepare)
   local conf = require("telescope.config").values
   local previewer = conf.file_previewer({})
   if not previewer or type(previewer.preview) ~= "function" then
@@ -101,16 +103,20 @@ function M.file_previewer()
   local preview = previewer.preview
   local teardown = previewer.teardown
   local request = 0
+  -- The entry on the screen: a refresh of the list asks for the same one again.
+  local shown
   if type(teardown) == "function" then
     previewer.teardown = function(self, ...)
       request = request + 1
+      shown = nil
       return teardown(self, ...)
     end
   end
   previewer.preview = function(self, entry, status)
     request = request + 1
     local current_request = request
-    if not entry or type(entry.value) ~= "string" or entry.value == "" then
+    if entry == shown or not entry or type(entry.value) ~= "string" or entry.value == "" then
+      shown = entry
       return preview(self, entry, status)
     end
 
@@ -119,26 +125,23 @@ function M.file_previewer()
       path = entry.cwd .. "/" .. path
     end
 
-    -- Clear an old selection immediately, then let libuv establish whether the
-    -- indexed path is materialized. Telescope retains full ownership of the
-    -- configured previewer, including custom hooks, titles, caching, and reads.
+    -- Clear an old selection immediately, then establish whether the indexed
+    -- path is materialized. Telescope retains full ownership of the configured
+    -- previewer, including custom hooks, titles, caching, and reads.
+    shown = nil
     preview(self, nil, status)
-    local ok = pcall(uv.fs_stat, path, function(_, stat)
-      vim.schedule(function()
-        if current_request ~= request or not stat then
-          return
-        end
-        local layout = status and status.layout
-        local window = layout and layout.preview
-        if not (window and vim.api.nvim_win_is_valid(window.winid)) then
-          return
-        end
-        preview(self, entry, status)
-      end)
+    prepare(path, function(exists)
+      if current_request ~= request or not exists then
+        return
+      end
+      local layout = status and status.layout
+      local window = layout and layout.preview
+      if not (window and vim.api.nvim_win_is_valid(window.winid)) then
+        return
+      end
+      shown = entry
+      preview(self, entry, status)
     end)
-    if not ok then
-      return
-    end
   end
   return previewer
 end
@@ -160,13 +163,30 @@ function M.find(opts)
 
   -- Recent files represent explicit editor activity, so they remain available
   -- even when discovery backends suppress their paths through .ignore.
-  local recent, recent_set = scope.filter_paths(recent_files.get(), root)
-  local entry_maker = make_entry.gen_from_file({})
+  local extra_results = {}
+  local open_prompt
+  local on_recent_change
+  -- How Telescope selects by configuration, once a change of the list overrode it.
+  local strategy
+  -- The selection says nothing while Telescope has not sorted by the new text yet.
+  local unsorted = false
+  local recent = recent_files.watch(root, function(_, new_list)
+    if new_list then
+      on_recent_change()
+    end
+  end)
+  -- Telescope follows a selection only by the entry itself, so keep each one.
+  local make_file_entry = make_entry.gen_from_file({})
+  local entries = {}
+  local function entry_maker(path)
+    entries[path] = entries[path] or make_file_entry(path)
+    return entries[path]
+  end
 
   local function make_finder(extra)
     -- Telescope table finders are immutable snapshots. Each async batch creates
     -- a fresh finder so the prompt remains stable while results update.
-    local results = M.merge_results(recent, recent_set, extra)
+    local results = M.merge_results(recent.paths, recent.set, extra)
     return finders.new_table({ results = results, entry_maker = entry_maker })
   end
 
@@ -209,8 +229,37 @@ function M.find(opts)
       debounce_timer:close()
     end
     kill_active()
+    recent:close()
     ops:reset()
     status:close()
+  end
+
+  -- Text and search results select the best match as configured.
+  local function select_as_configured(current)
+    if strategy then
+      current.selection_strategy = strategy[1]
+    end
+  end
+
+  -- A remembered file is gone, or one turned out to belong here. The user may have
+  -- moved to another entry by now: stay on it, and leave the prompt alone.
+  function on_recent_change()
+    local current = open_prompt and not cleaned and scope.current_picker(open_prompt)
+    if current then
+      strategy = strategy or { current.selection_strategy }
+      current.selection_strategy = unsorted and strategy[1] or "follow"
+      -- Keep the marks too, but not on what is no longer there.
+      local marks, listed = current._multi, {}
+      for _, path in ipairs(M.merge_results(recent.paths, recent.set, extra_results)) do
+        listed[path] = true
+      end
+      for _, entry in ipairs(marks and marks:get() or {}) do
+        if not listed[entry.value] then
+          marks:drop(entry)
+        end
+      end
+      current:refresh(make_finder(extra_results), { reset_prompt = false, multi = marks })
+    end
   end
 
   local picker = pickers.new({}, {
@@ -218,9 +267,17 @@ function M.find(opts)
     initial_mode = "insert",
     finder = make_finder(),
     sorter = conf.file_sorter({}),
-    previewer = M.file_previewer(),
+    previewer = M.file_previewer(function(path, callback)
+      recent:prepare(path, callback)
+    end),
     create_layout = scope.status_layout(status),
+    on_complete = {
+      function()
+        unsorted = false
+      end,
+    },
     attach_mappings = function(prompt_bufnr, map)
+      open_prompt = prompt_bufnr
       vim.api.nvim_create_autocmd({ "BufDelete", "BufUnload", "BufWipeout" }, {
         buffer = prompt_bufnr,
         once = true,
@@ -238,6 +295,11 @@ function M.find(opts)
         on_lines = function()
           if cleaned or debounce_timer:is_closing() then
             return
+          end
+          unsorted = true
+          local typed_in = scope.current_picker(prompt_bufnr)
+          if typed_in then
+            select_as_configured(typed_in)
           end
           debounce_timer:stop()
           debounce_timer:start(
@@ -263,6 +325,7 @@ function M.find(opts)
               query_gen = query_gen + 1
               local my_gen = query_gen
               local extra = {}
+              extra_results = extra
               local extra_seen = {}
 
               local n_sources = (use_fd and 1 or 0) + #M.sources
@@ -281,6 +344,7 @@ function M.find(opts)
                 end
                 local p = scope.current_picker(prompt_bufnr)
                 if p then
+                  select_as_configured(p)
                   p:refresh(make_finder(extra), { reset_prompt = false })
                   status:flush()
                 end

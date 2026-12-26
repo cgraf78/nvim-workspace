@@ -195,9 +195,16 @@ function M.find(opts)
   local active_procs = {}
   local query_gen = 0
   local cleaned = false
+  local search_recent
   -- Recent files represent explicit editor activity, so exact-file search may
   -- revisit them even when root discovery suppresses their paths through .ignore.
-  local recent = scope.filter_paths(recent_files.get(), root)
+  -- Only those that are known to exist: ripgrep prints what it found when it has
+  -- read them all, so a file that does not answer would keep the others back.
+  local recent = recent_files.watch(root, function()
+    if search_recent then
+      search_recent()
+    end
+  end)
   local status = scope.status()
   local ops = scope.operation_status(status)
 
@@ -212,10 +219,6 @@ function M.find(opts)
   -- --max-filesize 1M: skip large binaries/generated files.
   local rg_base = { "rg", "--vimgrep", "--fixed-strings", "--smart-case", "--max-filesize", "1M" }
   vim.list_extend(rg_base, scope.rg_visibility_args())
-
-  -- Search recent files first with --max-count 3 per file to avoid one large
-  -- file flooding the results before the broader root search completes.
-  local has_recent = #recent > 0
 
   local rg_root_prefix = { unpack(rg_base) }
   local n = #rg_root_prefix
@@ -238,6 +241,8 @@ function M.find(opts)
       debounce_timer:close()
     end
     kill_active()
+    search_recent = nil
+    recent:close()
     ops:reset()
     status:close()
   end
@@ -287,6 +292,7 @@ function M.find(opts)
               last_query = prompt
 
               kill_active()
+              search_recent = nil
               ops:reset()
 
               query_gen = query_gen + 1
@@ -294,7 +300,9 @@ function M.find(opts)
               local results = {}
               local seen = {}
 
-              local n_sources = (has_recent and 1 or 0) + (use_root_rg and 1 or 0) + #M.sources
+              local n_sources = (#recent.paths > 0 and 1 or 0)
+                + (use_root_rg and 1 or 0)
+                + #M.sources
               if n_sources == 0 then
                 return
               end
@@ -345,10 +353,24 @@ function M.find(opts)
                 return added
               end
 
-              -- Source 1: ripgrep on recent files
-              if has_recent then
+              -- Source 1: ripgrep on recent files, and once more on those that
+              -- answer only while this query is on the screen. With --max-count 3
+              -- per file, so that a large one does not flood the results before
+              -- the broader root search completes.
+              local searched = {}
+              function search_recent()
+                local paths = {}
+                for _, path in ipairs(recent:confirmed()) do
+                  if not searched[path] then
+                    searched[path] = true
+                    paths[#paths + 1] = path
+                  end
+                end
+                if #paths == 0 then
+                  return
+                end
                 ops:start("recent-rg", "Recent files...")
-                local cmd = M.recent_rg_args(rg_base, prompt, recent)
+                local cmd = M.recent_rg_args(rg_base, prompt, paths)
                 if not cmd then
                   ops:finish("recent-rg", "Recent files: query too long")
                 else
@@ -375,6 +397,7 @@ function M.find(opts)
                   scope.add_active_handle(active_procs, proc)
                 end
               end
+              search_recent()
 
               -- Root ripgrep is the broad fallback for normal roots. Large
               -- repo roots rely on recent-file exact searches plus indexed

@@ -22,6 +22,9 @@ standardizes on snacks.picker or fzf-lua, this adds a second picker stack.
 
 - file picker that shows recent files immediately, then progressively merges
   live `fd` results
+- no waiting for a slow disk, cloud folder, or dead network mount: while a picker
+  is open, a small helper process checks which recent files still exist, and
+  missing ones vanish from the list
 - grep picker that searches recent files first, then broader workspace roots
   with bounded `rg` arguments
 - visible HOME alias handling, so symlinked project roots keep the spelling the
