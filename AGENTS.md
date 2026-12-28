@@ -51,7 +51,7 @@ callbacks.
   ship. No suite needs `fd`.
 - `tests/neo-tree-integration-test` runs only when neo-tree.nvim, nui.nvim,
   plenary.nvim, and nvim-web-devicons exist under
-  `${XDG_DATA_HOME:-$HOME/.local/share}/nvim/lazy` (or the
+  `~/.local/share/nvim/lazy` (or the
   `NVIM_WORKSPACE_TEST_PLUGIN_ROOT` and `NVIM_WORKSPACE_TEST_*_DIR`
   overrides). CI has none of them, so it skips there: run it locally after
   touching Neo-tree code.
@@ -64,6 +64,13 @@ callbacks.
 
 ## Test isolation
 
+- Each `*-test` file loads `tests/lib/clean-env.sh` as its first command. It
+  starts the suite once more with listed variables only, a `HOME` below which
+  nothing can exist, no live tmux or Herdr server and, on Linux, no way to
+  become root. The file comes from `test-start/` of cgraf78/actions by
+  `consumer-ci/sync.sh`; never edit the copy. A variable that the tests need
+  belongs into `tests/lib/clean-env.conf`. CI refuses a changed copy and a suite
+  that does not load it first.
 - `_nvim_lua` runs `nvim --headless --noplugin -u NONE -i NONE` with an
   explicit `package.path`; never load the developer's config or ShaDa.
   Each invocation owns its XDG directories, runtime socket, and native log.

@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Load the checked-in Lua examples in headless Neovim.
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
 set -eo pipefail
 
 # shellcheck source=tests/helpers.sh

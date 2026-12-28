@@ -8,6 +8,12 @@ TEST_TMP_ROOT="${TEST_TMP_ROOT:-${TEST_TMP_BASE%/}/nvim-workspace-tests}"
 mkdir -p "$TEST_TMP_ROOT"
 LUA_FIXTURE_PATHS=()
 
+# `nvim` on PATH can be a launcher that needs the home of whoever runs this, which
+# no test has. Prefer the editor that it starts.
+if [[ -x ${TEST_HOST_HOME:-/nonexistent}/.local/share/neovim/neovim/bin/nvim ]]; then
+  PATH=$TEST_HOST_HOME/.local/share/neovim/neovim/bin:$PATH
+fi
+
 # shellcheck source=tests/nvim-runtime.sh
 . "$TEST_ROOT/tests/nvim-runtime.sh"
 

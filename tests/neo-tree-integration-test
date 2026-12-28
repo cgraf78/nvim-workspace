@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
 set -euo pipefail
 
 test_root=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 # shellcheck source=tests/nvim-runtime.sh
 . "$test_root/tests/nvim-runtime.sh"
 # Bypass HOME-dependent public launchers while preserving the managed binary.
-nvim_bin=${NVIM_WORKSPACE_TEST_NVIM_BIN:-$HOME/.local/share/neovim/neovim/bin/nvim}
+nvim_bin=${NVIM_WORKSPACE_TEST_NVIM_BIN:-$TEST_HOST_HOME/.local/share/neovim/neovim/bin/nvim}
 if [[ ! -x "$nvim_bin" ]]; then
   nvim_bin=$(command -v nvim)
 fi
-# Resolve optional read-only dependencies before replacing HOME and XDG roots.
-plugin_root=${NVIM_WORKSPACE_TEST_PLUGIN_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/nvim/lazy}
+# Optional read-only dependencies, where the caller's own Neovim keeps them.
+plugin_root=${NVIM_WORKSPACE_TEST_PLUGIN_ROOT:-$TEST_HOST_HOME/.local/share/nvim/lazy}
 neotree_dir=${NVIM_WORKSPACE_TEST_NEOTREE_DIR:-$plugin_root/neo-tree.nvim}
 nui_dir=${NVIM_WORKSPACE_TEST_NUI_DIR:-$plugin_root/nui.nvim}
 plenary_dir=${NVIM_WORKSPACE_TEST_PLENARY_DIR:-$plugin_root/plenary.nvim}
