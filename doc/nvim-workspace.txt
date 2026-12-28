@@ -289,6 +289,9 @@ setup({opts}) ~
   input, load on `VimEnter`, debounce saves on buffer add/delete, and save on
   `VimLeavePre`. `{opts}.save_debounce_ms` controls the buffer-change save
   debounce and defaults to 500.
+  Nothing is saved while only a commit or rebase message is open, so that
+  `git commit` does not replace the session of its directory (persistence.nvim's
+  own save at exit knows fewer of them; `require("persistence").stop()` turns it off.)
 
 load() ~
   Load the current persistence session when Neovim started without file

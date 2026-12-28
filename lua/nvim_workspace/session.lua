@@ -259,6 +259,29 @@ local function stop_save()
   end
 end
 
+local message_filetypes = {
+  gitcommit = true,
+  gitrebase = true,
+  hgcommit = true,
+  jj = true,
+  jjdescription = true,
+}
+
+-- Whether version control opened the editor for a message, and nothing else is open.
+-- That is no work to come back to, and must not take the place of the session.
+local function only_message()
+  local found = false
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.bo[buf].buftype == "" and vim.api.nvim_buf_get_name(buf) ~= "" then
+      if not message_filetypes[vim.bo[buf].filetype] then
+        return false
+      end
+      found = true
+    end
+  end
+  return found
+end
+
 -- Run `callback` once no autocommand runs, and return a function that stops waiting, or
 -- nil when it ran at once. One that waits lets others run in the middle of its work, as
 -- a formatter does during `:write`. Saving changes the working directory for a moment,
@@ -295,7 +318,7 @@ end
 -- What does not answer has no session of its own.
 local function save_later()
   local persistence_plugin = plugin()
-  if not persistence_plugin then
+  if not persistence_plugin or only_message() then
     return
   end
 
@@ -348,7 +371,7 @@ end
 local function save_at_exit()
   local persistence_plugin = plugin()
   stop_save()
-  if not persistence_plugin then
+  if not persistence_plugin or only_message() then
     return
   end
 
