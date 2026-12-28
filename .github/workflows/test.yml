@@ -30,6 +30,60 @@ jobs:
       # Exercise relative fixture entry points with a caller's CDPATH set.
       test-command: CDPATH=. tests/run
 
+  # The shell matrix has no plugins, so it skips the test with the real Neo-tree.
+  neo-tree:
+    name: Neo-tree integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nvim-neo-tree/neo-tree.nvim
+          ref: 0375b1b63cf86310840abe85cd55aa2a4317bba3
+          path: .ci-deps/neo-tree.nvim
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MunifTanjim/nui.nvim
+          ref: a2ef3bb6d871dc920af900fd653b8338f3339920
+          path: .ci-deps/nui.nvim
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nvim-lua/plenary.nvim
+          ref: 74b06c6c75e4eeb3108ec01852001636d85a932b
+          path: .ci-deps/plenary.nvim
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nvim-tree/nvim-web-devicons
+          ref: 567ab1b3bf6c4ee39ed80e3ef0bf2514df0923f3
+          path: .ci-deps/nvim-web-devicons
+          persist-credentials: false
+      - name: Install Neovim
+        run: |
+          archive="$RUNNER_TEMP/nvim.tar.gz"
+          curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 \
+            --retry 7 --retry-max-time 180 -o "$archive" \
+            https://github.com/neovim/neovim/releases/download/v0.13.0/nvim-linux-x86_64.tar.gz
+          printf '%s  %s\n' c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0 "$archive" |
+            sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+      - name: Test with the real Neo-tree
+        env:
+          NVIM_WORKSPACE_TEST_NVIM_BIN: ${{ runner.temp }}/nvim-linux-x86_64/bin/nvim
+          NVIM_WORKSPACE_TEST_PLUGIN_ROOT: ${{ github.workspace }}/.ci-deps
+        # A run without a passed case is a skip, which is what this job is against.
+        run: |
+          set -o pipefail
+          tests/neo-tree-integration-test 2>&1 | tee "$RUNNER_TEMP/neo-tree.log"
+          grep -q 'ok: neo-tree integration' "$RUNNER_TEMP/neo-tree.log"
+
   actions-sync:
     name: cgraf78/actions sync
     runs-on: ubuntu-24.04

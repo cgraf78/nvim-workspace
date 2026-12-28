@@ -53,8 +53,9 @@ callbacks.
   plenary.nvim, and nvim-web-devicons exist under
   `~/.local/share/nvim/lazy` (or the
   `NVIM_WORKSPACE_TEST_PLUGIN_ROOT` and `NVIM_WORKSPACE_TEST_*_DIR`
-  overrides). CI has none of them, so it skips there: run it locally after
-  touching Neo-tree code.
+  overrides), and otherwise skips, as in the shell matrix. The CI job `Neo-tree
+  integration` runs it with pinned plugins and Neovim. With
+  `NVIM_WORKSPACE_TEST_PLUGIN_ROOT` set, a missing plugin is a failure.
 - CI runs the shared shell matrix (macOS, CentOS Stream, Arch, Debian,
   Ubuntu, WSL, Fedora, Alpine) with profiles `base,lua,neovim,python`, and
   Termux with `base,neovim,python`. Termux has no standalone `lua` (lua54 and
