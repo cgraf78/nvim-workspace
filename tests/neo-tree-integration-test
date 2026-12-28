@@ -21,6 +21,11 @@ plenary_dir=${NVIM_WORKSPACE_TEST_PLENARY_DIR:-$plugin_root/plenary.nvim}
 devicons_dir=${NVIM_WORKSPACE_TEST_DEVICONS_DIR:-$plugin_root/nvim-web-devicons}
 for plugin_dir in "$neotree_dir" "$nui_dir" "$plenary_dir" "$devicons_dir"; do
   if [[ ! -d "$plugin_dir/lua" ]]; then
+    # Whoever says where the plugins are wants the test to run.
+    if [[ -n ${NVIM_WORKSPACE_TEST_PLUGIN_ROOT:-} ]]; then
+      printf 'FAIL: neo-tree integration: no plugin in %s\n' "$plugin_dir" >&2
+      exit 1
+    fi
     printf 'SKIP: neo-tree integration dependencies unavailable: %s\n' "$plugin_dir"
     exit 0
   fi
