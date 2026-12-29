@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shell:
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@0a99445753db1fe6edc6136397c5c00bb0137bc9
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a016b9eaf1f10ab465a18ab565672e46febd9b0b
     with:
       matrix-set: full
       profiles: base,lua,neovim,python
@@ -103,4 +103,4 @@ jobs:
       # files, so `.github/cgraf78-actions.lock` cannot be interpolated. This gate
       # verifies every unavoidable cgraf78/actions literal still matches that
       # single reviewed dependency decision.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@0a99445753db1fe6edc6136397c5c00bb0137bc9
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@a016b9eaf1f10ab465a18ab565672e46febd9b0b
