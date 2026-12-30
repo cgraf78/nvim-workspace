@@ -484,6 +484,9 @@ name=/usr/lib<nl>. "${root}$(dirname "$0")/<>a.sh"
 . "$(dirname "$0")<>x/a.sh"
 here=${0%/*}<nl>. "${here}x/<>a.sh"
 tool --file=${0%/*}/<>a.sh
+. "${lib:-$HOME/lib}/<>a.sh"
+lib=${lib:-$HOME/<>lib}
+. "a-$HOME/<>a.sh"
 EOF
 cat >"$tmp/shell-paths-expected" <<'EOF'
 /own/common.sh nil
@@ -536,6 +539,9 @@ nil nil
 nil nil
 nil nil
 /own/a.sh nil
+nil nil
+/home/someone/lib nil
+nil nil
 EOF
 result=$(_nvim_lua "
   vim.env.HOME = '/home/someone'

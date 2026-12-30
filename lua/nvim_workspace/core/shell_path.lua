@@ -131,8 +131,9 @@ local function last_expansion(text)
   else
     expansion = text:match("%$[%a_][%w_]*$")
   end
-  local previous = expansion and text:sub(-#expansion - 1, -#expansion - 1) or ""
-  return not previous:match("[%w._/+@~})-]") and expansion or nil
+  -- In `${name:-$HOME/lib}`, what stands in front is no part of the path.
+  local front = expansion and text:sub(1, -#expansion - 1):gsub(":[-=+?]$", ":") or ""
+  return not front:match("[%w._/+@~})-]$") and expansion or nil
 end
 
 --- Whether a comment above the line tells the language server which file is meant.
