@@ -247,9 +247,14 @@ function M.file_location_at_cursor(bufnr)
   return (location_at_cursor(bufnr or vim.api.nvim_get_current_buf()))
 end
 
+-- Edit exactly this path: a name is no pattern.
+local function edit_path(path)
+  vim.cmd({ cmd = "edit", args = { path }, magic = { file = false, bar = false } })
+end
+
 local function edit_location(location)
   if vim.fn.isdirectory(location.path) == 1 then
-    vim.cmd("edit " .. vim.fn.fnameescape(location.path))
+    edit_path(location.path)
     return true
   end
 
@@ -261,12 +266,12 @@ local function edit_location(location)
     -- Opening it again would fail with unsaved changes. The file on disk, where the line
     -- comes from, can be longer than the text here.
     vim.cmd("normal! m'")
-    local line = math.min(location.line, vim.api.nvim_buf_line_count(0))
-    vim.api.nvim_win_set_cursor(0, { line, 0 })
-    vim.cmd("normal! ^zv")
   else
-    vim.cmd("edit +" .. location.line .. " " .. vim.fn.fnameescape(location.path))
+    edit_path(location.path)
   end
+  local line = math.min(location.line, vim.api.nvim_buf_line_count(0))
+  vim.api.nvim_win_set_cursor(0, { line, 0 })
+  vim.cmd("normal! ^zv")
   if location.col > 0 then
     pcall(vim.api.nvim_win_set_cursor, 0, { location.line, location.col - 1 })
   end

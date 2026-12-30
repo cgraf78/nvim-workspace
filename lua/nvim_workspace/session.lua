@@ -180,7 +180,12 @@ local function save_in(roots, persistence_plugin)
   end
 
   local function go(command, dir)
-    vim.cmd("noautocmd " .. command .. " " .. vim.fn.fnameescape(dir))
+    vim.cmd({
+      cmd = command,
+      args = { dir },
+      magic = { file = false, bar = false },
+      mods = { noautocmd = true },
+    })
   end
   -- `:cd` ends a directory that only this window or tab has.
   local cwd, global = vim.fn.getcwd(), vim.fn.getcwd(-1, -1)

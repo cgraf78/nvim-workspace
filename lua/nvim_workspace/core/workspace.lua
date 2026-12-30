@@ -294,17 +294,49 @@ function M.display(root)
   return normalized
 end
 
--- The folder that the user typed. `*` and `?` can stand for the rest of a name.
+-- `path` as a pattern in which only `*` and `?` keep their meaning.
+local function wildcard_pattern(path)
+  return (M.literal_pattern(path):gsub("\\([*?])", "%1"))
+end
+
+-- The folder that the user typed. It can begin with a name for a file, such as `%:h`, have
+-- a backslash before a space, and `*` and `?` for the rest of a name.
 local function typed_dir(input)
+  if input:find("^[%%#]") and not uv.fs_stat(input) then
+    input = vim.fn.expand(input)
+  end
   local dir = M.normalize(input)
-  if input:find("[*?]") and not uv.fs_stat(dir) then
-    local pattern = M.literal_pattern(dir):gsub("\\([*?])", "%1")
-    local matches = vim.fn.glob(pattern, true, true)
+  if uv.fs_stat(dir) then
+    return dir
+  end
+  local unescaped = M.normalize((input:gsub("\\(.)", "%1")))
+  if uv.fs_stat(unescaped) then
+    return unescaped
+  end
+  if input:find("[*?]") then
+    local matches = vim.fn.glob(wildcard_pattern(dir), true, true)
     if #matches == 1 then
       return M.normalize(matches[1])
     end
   end
   return dir
+end
+
+--- Complete the folder that is typed into prompt_for_dir(). Neovim's own completion of
+--- folders takes the names for patterns.
+function M.complete_dir(lead)
+  if lead == "~" then
+    return { "~/" }
+  end
+  local typed, name = lead:match("^(.*/)([^/]*)$")
+  typed, name = typed or "", name or lead
+  local parent = M.absolute_path(typed == "" and "." or typed)
+  local pattern = M.literal_pattern(parent == "/" and "" or parent) .. "/"
+  local found = {}
+  for _, dir in ipairs(vim.fn.glob(pattern .. wildcard_pattern(name) .. "*/", false, true)) do
+    found[#found + 1] = typed .. vim.fs.basename((dir:gsub("/+$", ""))) .. "/"
+  end
+  return found
 end
 
 -- Shared directory prompt for UI surfaces that let the user re-scope a tool.
@@ -315,7 +347,7 @@ function M.prompt_for_dir(default_root, callback, opts)
   vim.ui.input({
     prompt = opts.prompt or "Directory: ",
     default = M.display(default_root or M.current_buffer_dir()),
-    completion = "dir",
+    completion = "customlist,v:lua.require'nvim_workspace.core.workspace'.complete_dir",
   }, function(input)
     if not input or input == "" then
       return
