@@ -2,6 +2,7 @@ local M = {}
 
 local list = require("nvim_workspace.core.list")
 local lsp = require("nvim_workspace.core.lsp")
+local shell_path = require("nvim_workspace.core.shell_path")
 local uv = require("nvim_workspace.core.uv")
 
 -- How long a function that has to return waits for the list of libraries.
@@ -205,9 +206,30 @@ local function candidates_for(path, bufnr)
   return candidates
 end
 
+local function shell_filetype(bufnr)
+  return config().shell_filetypes[vim.bo[bufnr].filetype] == true
+end
+
+-- What a shell file names at the cursor with an expansion in front: the full path, and the
+-- part that is written out. Nil for what the text does not say.
+local function shell_path_at_cursor(bufnr)
+  local win = vim.fn.bufwinid(bufnr)
+  if win == -1 or not shell_filetype(bufnr) then
+    return nil, nil
+  end
+  local cursor = vim.api.nvim_win_get_cursor(win)
+  local lines = vim.api.nvim_buf_get_lines(bufnr, 0, cursor[1], false)
+  return shell_path.at(lines, cursor[1], cursor[2] + 1, vim.api.nvim_buf_get_name(bufnr))
+end
+
 -- The path-like texts at the cursor, each with the line and column written behind it.
 local function references_at_cursor(bufnr)
   local references, seen = {}, {}
+  local path = shell_path_at_cursor(bufnr)
+  if path then
+    -- Before `<cfile>`, which takes the part behind the expansion for an absolute path.
+    references[1] = { path = path, line = 1, col = 0 }
+  end
   for _, raw in ipairs({ cursor_token(bufnr), vim.fn.expand("<cfile>") }) do
     if type(raw) == "string" and raw ~= "" and not seen[raw] then
       seen[raw] = true
@@ -703,10 +725,6 @@ function M.shell_location(symbol, bufnr)
   return location, reason
 end
 
-local function shell_filetype(bufnr)
-  return config().shell_filetypes[vim.bo[bufnr].filetype] == true
-end
-
 function M.goto_shell_definition(bufnr)
   bufnr = bufnr or vim.api.nvim_get_current_buf()
   if not shell_filetype(bufnr) then
@@ -899,6 +917,39 @@ local function look(continue, paths, optional, finish)
   end, "Looking at the file", finish)
 end
 
+-- Go to the only library that ends with the path at the cursor, or call `missing`. A file
+-- can name a library from a folder that only the caller knows, or through a variable.
+local function go_to_library(continue, bufnr, missing)
+  local _, written = shell_path_at_cursor(bufnr)
+  if not written then
+    missing()
+    return
+  end
+  continue(
+    function(done)
+      find_libraries(bufnr, function(libraries)
+        done(libraries and libraries.paths or {})
+      end)
+      return function() end
+    end,
+    "Searching for " .. written,
+    function(paths)
+      local ending = "/" .. written
+      local match, several
+      for _, path in ipairs(paths) do
+        if path:sub(-#ending) == ending and path ~= match then
+          match, several = path, match ~= nil
+        end
+      end
+      if match and not several then
+        edit_location({ path = match, line = 1, col = 0 })
+      else
+        missing()
+      end
+    end
+  )
+end
+
 -- Go to the file that the text at the cursor names, or call `missing`.
 local function go_to_file(continue, bufnr, missing)
   local may_look = {}
@@ -917,7 +968,7 @@ local function go_to_file(continue, bufnr, missing)
       elseif unknown then
         try({ unknown })
       else
-        missing()
+        go_to_library(continue, bufnr, missing)
       end
     end)
   end

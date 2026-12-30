@@ -426,6 +426,110 @@ result=$(_follow_in_tree "
 _assert_eq "navigation: no example in a text, no library for another project, no program or test for a library" \
   "$(for word in in_text in_library in_config everyday everyday; do echo "$word: $missing"; done)" "$result"
 
+# What a path with an expansion in front stands for in /own/script.sh, with "<>" before the
+# clicked letter. The last line of each text is clicked.
+cat >"$tmp/shell-paths" <<'EOF'
+. "$(dirname "$0")/<>common.sh"
+. "$(dirname "$0")/../lib/<>common.sh"
+. "$(dirname -- "$0")/x/<>common.sh" || exit 1
+. "$(dirname "${BASH_SOURCE[0]}")<>/common.sh"
+. "$(dirname "$0")"/<>common.sh
+. "${BASH_SOURCE[0]%/*}/../<>lib/a.sh"
+. "${0%/*}/<>a.sh"
+. "$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/<>a.sh"
+here=$(CDPATH='' cd -P -- "$(dirname -- "$0")/.." && pwd -P) || exit 1<nl>. "$here/lib/<>a.sh"
+  local -r here="$(cd "${BASH_SOURCE[0]%/*}" && pwd)" # own<nl>. "${here}/<>a.sh"
+here=${BASH_SOURCE[0]%/*}<nl>lib=$here/../lib<nl>. $lib/<>a.sh
+here=${0%/*}<nl>. "$here"/<>a.sh
+lib=/usr/lib<nl>. "$lib/<>a.sh"
+. "$HOME/lib/<>a.sh"
+here=${0%/*}<nl>here=$1<nl>. "$here/<>a.sh"
+. "$here/a.sh"<nl>. "$here/<>a.sh"
+there=${0%/*}<nl>. "$here/lib/<>a.sh"
+echo here=${0%/*}<nl>. "$here/<>a.sh"
+a=$b/x<nl>b=$a/x<nl>a=$b/x<nl>. "$a/<>c.sh"
+. "$(dirname "$1")/<>a.sh"
+. "$(other "$0")/<>a.sh"
+here=${0%/*}<nl>. "$he<>re/a.sh"
+. "$(dir<>name "$0")/a.sh"
+here=${0%/*}<nl>. "${he<>re}/a.sh"
+source hooks/lib/<>a.sh || return
+source /etc/<>a.sh
+source <>a.sh
+source hooks/<>
+EOF
+cat >"$tmp/shell-paths-expected" <<'EOF'
+/own/common.sh nil
+/own/../lib/common.sh lib/common.sh
+/own/x/common.sh x/common.sh
+/own/common.sh nil
+/own/common.sh nil
+/own/../lib/a.sh lib/a.sh
+/own/a.sh nil
+/own/a.sh nil
+/own/../lib/a.sh lib/a.sh
+/own/a.sh nil
+/own/../lib/a.sh nil
+/own/a.sh nil
+/usr/lib/a.sh nil
+/home/someone/lib/a.sh lib/a.sh
+nil nil
+nil nil
+nil lib/a.sh
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil hooks/lib/a.sh
+nil nil
+nil nil
+nil nil
+EOF
+result=$(_nvim_lua "
+  vim.env.HOME = '/home/someone'
+  local at = require('nvim_workspace.core.shell_path').at
+  for text in io.lines(fixture_paths.tmp .. '/shell-paths') do
+    local lines = vim.split(text, '<nl>', { plain = true })
+    local column = lines[#lines]:find('<>', 1, true)
+    lines[#lines] = lines[#lines]:gsub('<>', '')
+    local path, written = at(lines, #lines, column, '/own/script.sh')
+    print(tostring(path) .. ' ' .. tostring(written))
+  end
+" </dev/null)
+_assert_eq "navigation: shell texts that name the folder of the file" "$(cat "$tmp/shell-paths-expected")" "$result"
+
+mkdir -p "$tree/project/lib" "$tree/project/tests"
+printf 'nothing\n' | tee "$tree/project/lib/common.sh" "$tree/project/tests/helpers.sh" >"$tree/project/tests/run.sh"
+# shellcheck disable=SC2016 # texts for the fixture
+result=$(_follow_in_tree '
+  { "project/tests/run.sh", [[. "$(dirname "$0")/../lib/common.sh"]], 25 },
+  { "project/tests/run.sh", [[. "$(dirname "$0")/helpers.sh"]], 20 },
+  { "project/tests/run.sh", [[. "$(dirname "$0")/none.sh"]], 20 },
+  { ".bashrc", [[load shell/library.sh]], 7 },
+  { ".bashrc", [[load copy/library.sh]], 7 },
+  { ".bashrc", [[load ry.sh/library.sh]], 7 },
+  { ".bashrc", [[load library.sh]], 7 },
+  { ".workspace-extra/home/.local/bin/tool", [[. "${BASH_SOURCE[0]%/*}/../lib/shell/library.sh"]], 40 },
+  { "project/run.sh", [[load shell/library.sh]], 7 },
+')
+# shellcheck disable=SC2016 # the same texts
+_assert_eq "navigation: a path beside the file, and one that only a library has" "$(
+  cat <<EOF
+. "\$(dirname "\$0")/../lib/common.sh": project/lib/common.sh:1
+. "\$(dirname "\$0")/helpers.sh": project/tests/helpers.sh:1
+. "\$(dirname "\$0")/none.sh": $missing
+load shell/library.sh: .local/lib/shell/library.sh:1
+load copy/library.sh: .local/lib/shell/copy/library.sh:1
+load ry.sh/library.sh: $missing
+load library.sh: $missing
+. "\${BASH_SOURCE[0]%/*}/../lib/shell/library.sh": .local/lib/shell/library.sh:1
+load shell/library.sh: $missing
+EOF
+)" "$result"
+
 # rg says 2 when it could not read a folder.
 cp "$find_bin/rg" "$tmp/rg-ok"
 printf '#!/bin/sh\n"%s" "$@"\nexit 2\n' "$tmp/rg-ok" >"$find_bin/rg"

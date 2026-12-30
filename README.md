@@ -264,7 +264,10 @@ vim.keymap.set("n", "<C-LeftMouse>", navigation.goto_mouse)
 `navigation.follow()` is an alias for `navigation["goto"]()` and asks LSP for a
 definition first, then falls back to literal file references and shell-symbol
 lookup when useful. Shell-like filetypes check literal paths before LSP because
-quoted paths are common and shell LSP coverage is uneven.
+quoted paths are common and shell LSP coverage is uneven. A path can begin with the
+folder of the file, as in `$(dirname "$0")/../lib/common.sh`, or with a variable that is
+set to it. One that exists nowhere, such as `hooks/common.sh` in
+`load hooks/common.sh`, means the only one of the `shell.home_libraries` that ends with it.
 
 A search or a file that takes long does not block the editor for good: any key ends
 the wait and does nothing else, and after half a second a message says so. A
