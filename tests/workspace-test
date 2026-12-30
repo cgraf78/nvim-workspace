@@ -250,13 +250,18 @@ result=$(_nvim_lua "
     completion = opts.completion
   end
   workspace.prompt_for_dir(fixture_paths.odd, function() end)
+  -- Older versions know this kind of completion only for the prompt itself.
+  local function complete(typed)
+    local ok, found = pcall(vim.fn.getcompletion, typed, completion)
+    return ok and found or workspace.complete_dir(typed)
+  end
   vim.env.HOME = fixture_paths.odd .. '/two words'
   vim.fn.mkdir(vim.env.HOME .. '/in-home')
   vim.fn.writefile({}, fixture_paths.odd .. '/a-file')
   for _, typed in ipairs({ 'a', 'two', 'a{', 'a*c', './two', 'two words/', 'none', '~', '~/in-h' }) do
-    print(typed .. ': ' .. table.concat(vim.fn.getcompletion(typed, completion), ' | ') .. '.')
+    print(typed .. ': ' .. table.concat(complete(typed), ' | ') .. '.')
   end
-  local full = vim.fn.getcompletion(fixture_paths.odd .. '/two', completion)
+  local full = complete(fixture_paths.odd .. '/two')
   print(#full == 1 and full[1] == fixture_paths.odd .. '/two words/')
 ")
 expected="$(
