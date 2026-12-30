@@ -211,21 +211,25 @@ local function shell_filetype(bufnr)
 end
 
 -- What a shell file names at the cursor with an expansion in front: the full path, and the
--- part that is written out. Nil for what the text does not say.
-local function shell_path_at_cursor(bufnr)
+-- part that is written out. Nil for what the text does not say. It is a guess where a
+-- directive names the file for the language server: then `guess` asks for it.
+local function shell_path_at_cursor(bufnr, guess)
   local win = vim.fn.bufwinid(bufnr)
   if win == -1 or not shell_filetype(bufnr) then
     return nil, nil
   end
   local cursor = vim.api.nvim_win_get_cursor(win)
   local lines = vim.api.nvim_buf_get_lines(bufnr, 0, cursor[1], false)
+  if not guess and shell_path.has_directive(lines, cursor[1]) then
+    return nil, nil
+  end
   return shell_path.at(lines, cursor[1], cursor[2] + 1, vim.api.nvim_buf_get_name(bufnr))
 end
 
 -- The path-like texts at the cursor, each with the line and column written behind it.
-local function references_at_cursor(bufnr)
+local function references_at_cursor(bufnr, guess)
   local references, seen = {}, {}
-  local path = shell_path_at_cursor(bufnr)
+  local path = shell_path_at_cursor(bufnr, guess)
   if path then
     -- Before `<cfile>`, which takes the part behind the expansion for an absolute path.
     references[1] = { path = path, line = 1, col = 0 }
@@ -245,8 +249,8 @@ end
 
 -- The first of these texts that names something. `may_look` says by path whether it can be
 -- looked at. Where that is nil, nobody knows yet: returns nil and that path.
-local function location_at_cursor(bufnr, may_look)
-  for _, reference in ipairs(references_at_cursor(bufnr)) do
+local function location_at_cursor(bufnr, may_look, guess)
+  for _, reference in ipairs(references_at_cursor(bufnr, guess)) do
     for _, candidate in ipairs(candidates_for(reference.path, bufnr)) do
       local allowed = not may_look or may_look[candidate]
       if allowed == nil then
@@ -266,7 +270,7 @@ local function location_at_cursor(bufnr, may_look)
 end
 
 function M.file_location_at_cursor(bufnr)
-  return (location_at_cursor(bufnr or vim.api.nvim_get_current_buf()))
+  return (location_at_cursor(bufnr or vim.api.nvim_get_current_buf(), nil, true))
 end
 
 local function edit_location(location)
@@ -877,13 +881,13 @@ end
 -- The files that the steps of `goto` look at for this position, and those that they may
 -- not need: a relative text means a file in the current directory only if there is none
 -- beside the file.
-local function files_to_look_at(bufnr)
+local function files_to_look_at(bufnr, guess)
   local needed, optional = {}, {}
   local name = vim.api.nvim_buf_get_name(bufnr)
   if name ~= "" and vim.bo[bufnr].buftype == "" and shell_filetype(bufnr) then
     needed[1] = name
   end
-  for _, reference in ipairs(references_at_cursor(bufnr)) do
+  for _, reference in ipairs(references_at_cursor(bufnr, guess)) do
     local candidates = candidates_for(reference.path, bufnr)
     needed[#needed + 1] = candidates[1]
     optional[#optional + 1] = candidates[2]
@@ -919,8 +923,8 @@ end
 
 -- Go to the only library that ends with the path at the cursor, or call `missing`. A file
 -- can name a library from a folder that only the caller knows, or through a variable.
-local function go_to_library(continue, bufnr, missing)
-  local _, written = shell_path_at_cursor(bufnr)
+local function go_to_library(continue, bufnr, missing, guess)
+  local _, written = shell_path_at_cursor(bufnr, guess)
   if not written then
     missing()
     return
@@ -950,8 +954,9 @@ local function go_to_library(continue, bufnr, missing)
   )
 end
 
--- Go to the file that the text at the cursor names, or call `missing`.
-local function go_to_file(continue, bufnr, missing)
+-- Go to the file that the text at the cursor names, or call `missing`. `guess` is for
+-- after the language server, see shell_path_at_cursor().
+local function go_to_file(continue, bufnr, missing, guess)
   local may_look = {}
   local function try(paths, optional)
     look(continue, paths, optional, function(answered)
@@ -962,17 +967,17 @@ local function go_to_file(continue, bufnr, missing)
       for _, path in ipairs(paths) do
         may_look[path] = may_look[path] or false
       end
-      local location, unknown = location_at_cursor(bufnr, may_look)
+      local location, unknown = location_at_cursor(bufnr, may_look, guess)
       if location then
         edit_location(location)
       elseif unknown then
         try({ unknown })
       else
-        go_to_library(continue, bufnr, missing)
+        go_to_library(continue, bufnr, missing, guess)
       end
     end)
   end
-  try(files_to_look_at(bufnr))
+  try(files_to_look_at(bufnr, guess))
 end
 
 -- Stops what goes on in the background for the last key.
@@ -1162,13 +1167,16 @@ M["goto"] = function()
   end
 
   local function fallback(continue, lsp_empty)
-    if path_first then
+    local before = path_first and { shell_path_at_cursor(bufnr) } or {}
+    local now = path_first and { shell_path_at_cursor(bufnr, true) } or {}
+    -- Already tried, unless a directive put it off.
+    if path_first and before[1] == now[1] and before[2] == now[2] then
       last_step(continue, lsp_empty)
       return
     end
     go_to_file(continue, bufnr, function()
       last_step(continue, lsp_empty)
-    end)
+    end, true)
   end
 
   local function ask_server()

@@ -7,6 +7,9 @@ local M = {}
 -- What a path is written with, without quotes and expansions.
 local literal = "[%w._/+@-]"
 
+-- Longer lines hold data, and the patterns below take seconds for some of them.
+local max_length = 1000
+
 -- A folder can be named through a variable that is named through another one.
 local max_depth = 5
 
@@ -35,16 +38,29 @@ local function is_declaration(text)
   return (command == "" or declarations[command] == true) and options:match("^[-%a%s]*$") ~= nil
 end
 
--- What the last assignment above `row` gives the variable.
+-- What the last assignment above `row` gives the variable. Nil if that is not certain.
 local function variable(name, context, row, depth)
   if name == "HOME" then
     return vim.env.HOME
   end
+  local word = "%f[%w_]" .. name .. "%f[^%w_]"
   for number = row - 1, 1, -1 do
-    local before, value = context.lines[number]:match("^(.-)%f[%w_]" .. name .. "=(.*)$")
-    if before and is_declaration(before) then
-      value = value:gsub("%s*||.*$", ""):gsub("%s*;.*$", ""):gsub("%s+#.*$", "")
-      return value_of(unquoted(value), context, number, depth + 1)
+    local line = context.lines[number]
+    if line:find(name, 1, true) and not line:match("^%s*#") then
+      if #line > max_length or line:match("%f[%w_]for%s+" .. word) then
+        return nil
+      end
+      if line:match("%f[%w_]read%s[^|;&]*" .. word) then
+        return nil
+      end
+      local before, value = (" " .. line):match("^(.-[%s;&|({])" .. name .. "%+?=(.*)$")
+      if before then
+        if not is_declaration(before) or line:find(name .. "+=", 1, true) then
+          return nil
+        end
+        value = value:gsub("%s*||.*$", ""):gsub("%s*;.*$", ""):gsub("%s+#.*$", "")
+        return value_of(unquoted(value), context, number, depth + 1)
+      end
     end
   end
   return nil
@@ -102,15 +118,35 @@ value_of = function(text, context, row, depth)
   return base and base .. rest or nil
 end
 
--- The last expansion in `text`, which ends there.
+-- The expansion at the end of `text`. Nil if it is only a part of a longer name, as in
+-- `$root$name` or `lib$name`.
 local function last_expansion(text)
+  local expansion
   local close = text:sub(-1)
-  local pair = close == ")" and "%$%b()$" or close == "}" and "%$%b{}$"
-  if not pair then
-    return nil
+  if close == ")" then
+    -- From the left, so that the outermost one is found.
+    expansion = text:match("%$%b()$")
+  elseif close == "}" then
+    expansion = text:match("%$%b{}$")
+  else
+    expansion = text:match("%$[%a_][%w_]*$")
   end
-  -- From the left, so that the outermost one is found.
-  return text:match(pair)
+  local previous = expansion and text:sub(-#expansion - 1, -#expansion - 1) or ""
+  return not previous:match("[%w._/+@~})-]") and expansion or nil
+end
+
+--- Whether a comment above the line tells the language server which file is meant.
+function M.has_directive(lines, row)
+  for number = row - 1, 1, -1 do
+    local comment = lines[number]:match("^%s*#(.*)$")
+    if not comment then
+      return false
+    end
+    if comment:match("^%s*shellcheck%s.*source=") then
+      return true
+    end
+  end
+  return false
 end
 
 --- The path at a position (row and column from 1) in the lines of the shell file `file`.
@@ -119,7 +155,7 @@ end
 --- is written behind the expansion, without `../` in front, or nil if that is no path.
 function M.at(lines, row, column, file)
   local line = lines[row] or ""
-  if not line:sub(column, column):match(literal) then
+  if #line > max_length or not line:sub(column, column):match(literal) then
     return nil, nil
   end
   local first, last = column, column
@@ -131,6 +167,7 @@ function M.at(lines, row, column, file)
   end
 
   local before, written = line:sub(1, first - 1), line:sub(first, last)
+  local expanded = before:match("[$})]$") or before:match('[%w_})]"$')
   local expansion
   if before:sub(-1) == "$" then
     local name = written:match("^[%a_][%w_]*")
@@ -138,14 +175,15 @@ function M.at(lines, row, column, file)
     if not name or column < first + #name then
       return nil, nil
     end
-    expansion, written = "$" .. name, written:sub(#name + 1)
+    expansion, written = last_expansion(before .. name), written:sub(#name + 1)
   elseif before:sub(-2) == "${" then
     return nil, nil
   else
     -- Quotes can end before the literal part: "$dir"/common.sh
-    expansion = last_expansion(before)
-      or last_expansion((before:gsub('"$', "")))
-      or before:match('(%$[%a_][%w_]*)"$')
+    expansion = last_expansion((before:gsub('"$', "")))
+  end
+  if expanded and written:sub(1, 1) ~= "/" then
+    return nil, nil
   end
 
   local path
@@ -155,7 +193,7 @@ function M.at(lines, row, column, file)
   end
 
   local tail = written
-  if expansion then
+  if expanded then
     tail = tail:gsub("^/", "")
   end
   while tail:match("^%.%.?/") do

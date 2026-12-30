@@ -313,7 +313,12 @@ _follow_in_tree() {
         home_libraries = function(done)
           calls = calls + 1
           vim.defer_fn(function()
-            local libraries = { '.local/lib/shell/library.sh', '.local/lib/shell/copy/library.sh' }
+            local libraries = {
+              '.local/lib/shell/library.sh',
+              '.local/lib/shell/copy/library.sh',
+              '.local/lib/shell/a/twice/same.sh',
+              '.local/lib/shell/b/twice/same.sh',
+            }
             done(libraries)
             -- Only the first answer counts.
             done(libraries)
@@ -457,6 +462,28 @@ source hooks/lib/<>a.sh || return
 source /etc/<>a.sh
 source <>a.sh
 source hooks/<>
+. "$(dirname "${0}")/<>a.sh"
+. "$(dirname "$BASH_SOURCE")/<>a.sh"
+. "$(dirname "${BASH_SOURCE[0]:-$0}")/<>a.sh"
+here=${0%/*}; readonly here<nl>. "$here/<>a.sh"
+export here=${0%/*}<nl>. "$here/<>a.sh"
+declare -r here=${0%/*}<nl>. "$here/<>a.sh"
+readonly here=${0%/*}<nl>. "$here/<>a.sh"
+typeset here=${0%/*}<nl>. "$here/<>a.sh"
+here=${0%/*}<nl># here=/other<nl>. "$here/<>a.sh"
+here=${0%/*}<nl>other --here=/x "$here" <"$here"<nl>. "$here/<>a.sh"
+. "${other%/*}/<>a.sh"
+here=${0%/*}<nl>for here in /a /b; do<nl>. "$here/<>a.sh"
+here=${0%/*}<nl>while read -r x here; do<nl>. "$here/<>a.sh"
+here=${0%/*}<nl>local a=1 here=$1<nl>. "$here/<>a.sh"
+here=${0%/*}<nl>[ -z "$1" ] && here=$1<nl>. "$here/<>a.sh"
+here=${0%/*}<nl>here+=/lib<nl>. "$here/<>a.sh"
+name=/usr/lib<nl>. "$HOME/${name}/<>a.sh"
+name=/usr/lib<nl>. "$root$name/<>a.sh"
+name=/usr/lib<nl>. "${root}$(dirname "$0")/<>a.sh"
+. "$(dirname "$0")<>x/a.sh"
+here=${0%/*}<nl>. "${here}x/<>a.sh"
+tool --file=${0%/*}/<>a.sh
 EOF
 cat >"$tmp/shell-paths-expected" <<'EOF'
 /own/common.sh nil
@@ -487,6 +514,28 @@ nil hooks/lib/a.sh
 nil nil
 nil nil
 nil nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+/own/a.sh nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+nil nil
+/own/a.sh nil
 EOF
 result=$(_nvim_lua "
   vim.env.HOME = '/home/someone'
@@ -501,16 +550,33 @@ result=$(_nvim_lua "
 " </dev/null)
 _assert_eq "navigation: shell texts that name the folder of the file" "$(cat "$tmp/shell-paths-expected")" "$result"
 
-mkdir -p "$tree/project/lib" "$tree/project/tests"
+# Data in a long line, and a buffer without a name.
+result=$(_nvim_lua "
+  local at = require('nvim_workspace.core.shell_path').at
+  local start = vim.fn.reltime()
+  for _, data in ipairs({ ('A'):rep(100000) .. '==', (' '):rep(100000), ('\$('):rep(50000) }) do
+    print(at({ 'here=' .. data, '. \$here/a.sh' }, 2, 10, '/own/script.sh'))
+    print(at({ data .. '/a.sh' }, 1, #data + 3, '/own/script.sh'))
+  end
+  print(at({ '. \${0%/*}/a.sh' }, 1, 12, ''))
+  print(vim.fn.reltimefloat(vim.fn.reltime(start)) < 1 and 'in time' or 'too late')
+")
+_assert_eq "navigation: a long line is no path, and takes no time" \
+  "$(printf 'nil nil\n%.0s' 1 2 3 4 5 6 7)"$'\nin time' "$(tr '\t' ' ' <<<"$result")"
+
+mkdir -p "$tree/project/lib" "$tree/project/tests/usr" "$tree"/.local/lib/shell/{a,b}/twice
+touch "$tree"/.local/lib/shell/{a,b}/twice/same.sh
 printf 'nothing\n' | tee "$tree/project/lib/common.sh" "$tree/project/tests/helpers.sh" >"$tree/project/tests/run.sh"
 # shellcheck disable=SC2016 # texts for the fixture
 result=$(_follow_in_tree '
   { "project/tests/run.sh", [[. "$(dirname "$0")/../lib/common.sh"]], 25 },
   { "project/tests/run.sh", [[. "$(dirname "$0")/helpers.sh"]], 20 },
   { "project/tests/run.sh", [[. "$(dirname "$0")/none.sh"]], 20 },
+  { "project/tests/run.sh", [[ls "$(dirname "$0")/usr"]], 22 },
   { ".bashrc", [[load shell/library.sh]], 7 },
   { ".bashrc", [[load copy/library.sh]], 7 },
-  { ".bashrc", [[load ry.sh/library.sh]], 7 },
+  { ".bashrc", [[load opy/library.sh]], 7 },
+  { ".bashrc", [[load twice/same.sh]], 7 },
   { ".bashrc", [[load library.sh]], 7 },
   { ".workspace-extra/home/.local/bin/tool", [[. "${BASH_SOURCE[0]%/*}/../lib/shell/library.sh"]], 40 },
   { "project/run.sh", [[load shell/library.sh]], 7 },
@@ -521,14 +587,48 @@ _assert_eq "navigation: a path beside the file, and one that only a library has"
 . "\$(dirname "\$0")/../lib/common.sh": project/lib/common.sh:1
 . "\$(dirname "\$0")/helpers.sh": project/tests/helpers.sh:1
 . "\$(dirname "\$0")/none.sh": $missing
+ls "\$(dirname "\$0")/usr": project/tests/usr/:1
 load shell/library.sh: .local/lib/shell/library.sh:1
 load copy/library.sh: .local/lib/shell/copy/library.sh:1
-load ry.sh/library.sh: $missing
+load opy/library.sh: $missing
+load twice/same.sh: $missing
 load library.sh: $missing
 . "\${BASH_SOURCE[0]%/*}/../lib/shell/library.sh": .local/lib/shell/library.sh:1
 load shell/library.sh: $missing
 EOF
 )" "$result"
+
+# The server knows which file a directive names. A guess counts only when it finds none.
+# shellcheck disable=SC2016 # texts for the fixture
+directives='
+  { "project/tests/run.sh", [[. "$(dirname "$0")/helpers.sh"]], 20 },
+  { ".bashrc", [[load shell/library.sh]], 7 },
+'
+printf 'nothing\n# shellcheck source=lib/common.sh\n# Another comment.\n' |
+  tee "$tree/project/tests/run.sh" >"$tree/.bashrc"
+# shellcheck disable=SC2016 # the same texts
+{
+  _assert_eq "navigation: what a directive names comes before a guess" \
+    "$(printf '%s: project/lib/common.sh:1\n' '. "$(dirname "$0")/helpers.sh"' 'load shell/library.sh')" \
+    "$(_follow_in_tree "$directives" "'/project/lib/common.sh'")"
+  _assert_eq "navigation: without an answer about the directive, the guess" \
+    '. "$(dirname "$0")/helpers.sh": project/tests/helpers.sh:1
+load shell/library.sh: .local/lib/shell/library.sh:1' "$(_follow_in_tree "$directives" nil)"
+}
+printf 'nothing\n' | tee "$tree/project/tests/run.sh" >"$tree/.bashrc"
+
+# shellcheck disable=SC2016 # a text for the fixture
+result=$(_nvim_lua "
+  vim.cmd.edit(vim.fn.fnameescape(fixture_paths.tree .. '/project/tests/run.sh'))
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { '. \$(dirname \$0)/helpers.sh' })
+  vim.api.nvim_win_set_cursor(0, { 1, 20 })
+  for _, filetype in ipairs({ 'sh', 'lua' }) do
+    vim.bo.filetype = filetype
+    local location = require('nvim_workspace.navigation').file_location_at_cursor()
+    print(location and vim.fs.basename(location.path) or 'nothing')
+  end
+")
+_assert_eq "navigation: only a shell file has shell paths" $'helpers.sh\nnothing' "$result"
 
 # rg says 2 when it could not read a folder.
 cp "$find_bin/rg" "$tmp/rg-ok"
