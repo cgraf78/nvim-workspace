@@ -305,8 +305,9 @@ _assert_eq "shell: root_dir looks only at a file that answers, and answers only 
 
 echo ""
 
-# A home and an overlay in a folder whose name is a pattern for Neovim's glob().
-odd="$tmp/a{b,c}[d]"
+# A home and an overlay in a folder whose name is a pattern and a command for
+# Neovim's glob().
+odd="$tmp/a{b,c}[d]${COMMAND_NAMES[0]}"
 odd_overlay="$odd/.workspace-extra/home"
 for odd_root in "$odd" "$odd_overlay"; do
   mkdir -p "$odd_root/programs"
@@ -314,9 +315,11 @@ for odd_root in "$odd" "$odd_overlay"; do
   printf '\177ELF' >"$odd_root/programs/compiled"
 done
 mkdir -p "$odd/.workspace-extra/.git"
-_set_fixture_paths odd="$odd"
+mkdir "$tmp/odd-cwd"
+_set_fixture_paths odd="$odd" odd_cwd="$tmp/odd-cwd"
 result=$(_nvim_lua "
   vim.env.HOME = fixture_paths.odd
+  vim.cmd.cd(fixture_paths.odd_cwd)
   package.loaded['nvim_workspace.core.workspace'] = nil
   local home = fixture_paths.odd
   require('nvim_workspace').setup({
@@ -336,3 +339,4 @@ result=$(_nvim_lua "
 ")
 _assert_eq "shell: the name of a home is no part of a pattern" \
   $'1 script\n1 script\nprograms/script' "$(tr '\t' ' ' <<<"$result")"
+_assert_no_command_ran "shell" "$tmp"

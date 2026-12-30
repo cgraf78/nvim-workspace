@@ -99,6 +99,29 @@ expected="$(printf 'true\n%s\n4\n1' "$project/lib/target.sh")"
 _assert_eq "navigation: goto_file_at_cursor opens the resolved location" \
   "$expected" "$result"
 
+commands="$tmp/commands"
+for name in "${COMMAND_NAMES[@]}"; do
+  mkdir -p "$commands/$name"
+  printf 'one\ntwo\n' >"$commands/$name/target.sh"
+done
+_set_fixture_paths commands="$commands"
+result=$(_nvim_lua "
+  local navigation = require('nvim_workspace.navigation')
+  vim.cmd.cd(fixture_paths.commands)
+  for _, name in ipairs(vim.fn.readdir(fixture_paths.commands)) do
+    local dir = fixture_paths.commands .. '/' .. name
+    vim.cmd.new()
+    vim.api.nvim_buf_set_name(0, dir .. '/current.sh')
+    vim.bo.buftype = 'nofile'
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { './target.sh:2' })
+    navigation.goto_file_at_cursor()
+    print(vim.api.nvim_buf_get_name(0) == dir .. '/target.sh', vim.fn.line('.'))
+  end
+")
+_assert_eq "navigation: opens a file in a folder that is named like a command" \
+  "$(printf 'true 2\n%.0s' "${COMMAND_NAMES[@]}")" "$result"
+_assert_no_command_ran "navigation" "$commands"
+
 result=$(PATH="$bin:$PATH" _nvim_lua "
   vim.env.NAV_RG_MODE = 'single'
   vim.env.NAV_RG_PATH = fixture_paths.project .. '/lib/target.sh'

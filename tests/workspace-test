@@ -67,6 +67,52 @@ result=$(_nvim_lua "
 ")
 _assert_eq "paths: the name of a folder is no pattern" "7 names" "$result"
 
+commands=$(_realpath "$(_tmpdir)")
+for name in "${COMMAND_NAMES[@]}"; do
+  mkdir -p "$commands/$name/lib"
+  touch "$commands/$name/lib/file.sh"
+done
+_set_fixture_paths commands="$commands"
+result=$(_nvim_lua "
+  local workspace = require('nvim_workspace.core.workspace')
+  vim.cmd.cd(vim.fn.fnameescape(fixture_paths.commands))
+  local names = vim.fn.readdir(fixture_paths.commands)
+  local function check(call, name, want, got)
+    if got ~= want then
+      print(call .. ' of ' .. vim.inspect(name) .. ': ' .. vim.inspect(got))
+    end
+  end
+  local function prompt(typed)
+    local opened
+    vim.ui.input = function(_, callback)
+      callback(typed)
+    end
+    workspace.prompt_for_dir(nil, function(root)
+      opened = root
+    end)
+    vim.wait(1000, function()
+      return opened ~= nil
+    end)
+    return opened
+  end
+  for _, name in ipairs(names) do
+    local folder = fixture_paths.commands .. '/' .. name
+    local dir = folder .. '/lib'
+    vim.api.nvim_buf_set_name(vim.api.nvim_create_buf(true, false), dir .. '/file.sh')
+    vim.cmd.buffer(vim.fn.bufnr('\$'))
+    for _, call in ipairs({ 'absolute_path', 'normalize', 'canonical', 'repo_root' }) do
+      check(call, name, dir, workspace[call](dir))
+    end
+    check('current_buffer_dir', name, dir, workspace.current_buffer_dir())
+    check('prompt_for_dir', name, dir, prompt(dir))
+    check('prompt_for_dir with a wildcard', name, dir, prompt(folder .. '/li*'))
+    check('complete_dir', name, dir .. '/', workspace.complete_dir(folder .. '/')[1])
+  end
+  print(#names .. ' names')
+")
+_assert_eq "paths: a folder can be named like a command" "${#COMMAND_NAMES[@]} names" "$result"
+_assert_no_command_ran "paths" "$commands"
+
 result=$(FOLDER=lib UNSET_FOLDER='' _nvim_lua "
   local workspace = require('nvim_workspace.core.workspace')
   vim.env.UNSET_FOLDER = nil

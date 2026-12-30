@@ -54,6 +54,15 @@ _realpath() {
   python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$1"
 }
 
+# Names of folders that a shell or Neovim could take for a command, and the file
+# that such a command would make.
+# shellcheck disable=SC2016,SC2034 # names of folders, which the suites use
+COMMAND_NAMES=('a`touch RAN`b' '$(touch RAN)' '`=writefile([], "RAN")`' $'a\ncall writefile([], "RAN")')
+
+_assert_no_command_ran() {
+  _assert_eq "$1: no name is run as a command" "" "$(find "$2" -name RAN)"
+}
+
 _set_fixture_paths() {
   local assignment
   for assignment; do

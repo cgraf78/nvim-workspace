@@ -140,6 +140,31 @@ expected="$(printf '%s\n%s|%s' "$home_root" "$home_root" "$project_root")"
 _assert_eq "session: saves file project session from different launch cwd" \
   "$expected" "$result"
 
+commands=$(_realpath "$(_tmpdir)")
+for name in "${COMMAND_NAMES[@]}"; do
+  mkdir -p "$commands/$name/.git"
+done
+_set_fixture_paths commands="$commands"
+result=$(_nvim_lua "
+  local restore = require('nvim_workspace.session')
+  vim.cmd.cd(fixture_paths.commands)
+  for _, name in ipairs(vim.fn.readdir(fixture_paths.commands)) do
+    local dir = fixture_paths.commands .. '/' .. name
+    vim.cmd.new()
+    vim.api.nvim_buf_set_name(0, dir .. '/file.lua')
+    local saved = {}
+    restore.save_current({
+      save = function()
+        saved[#saved + 1] = vim.fn.getcwd()
+      end,
+    })
+    print(vim.tbl_contains(saved, dir), vim.fn.getcwd() == fixture_paths.commands)
+  end
+")
+_assert_eq "session: saves in a folder that is named like a command" \
+  "$(printf 'true true\n%.0s' "${COMMAND_NAMES[@]}")" "$result"
+_assert_no_command_ran "session" "$commands"
+
 home_save_tmp=$(_tmpdir)
 mkdir -p "$home_save_tmp/home/project/src" "$home_save_tmp/home/project/.git"
 home_save_file="$home_save_tmp/home/project/src/session.lua"
