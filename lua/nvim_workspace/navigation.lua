@@ -293,7 +293,9 @@ local function edit_location(location)
     -- comes from, can be longer than the text here.
     vim.cmd("normal! m'")
   else
-    edit_path(location.path)
+    -- After the question about a swap file, the file is open and there is an error as well.
+    local ok, err = pcall(edit_path, location.path)
+    assert(ok or vim.api.nvim_buf_get_name(0) ~= current, err)
   end
   local line = math.min(location.line, vim.api.nvim_buf_line_count(0))
   vim.api.nvim_win_set_cursor(0, { line, 0 })
