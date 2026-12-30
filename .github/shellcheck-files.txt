@@ -17,4 +17,5 @@ program	tests/run
 program	tests/session-test
 program	tests/shell-test
 program	tests/slow-mount.sh
+program	tests/waiting-test
 program	tests/workspace-test

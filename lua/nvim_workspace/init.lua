@@ -5,6 +5,7 @@ local uv = require("nvim_workspace.core.uv")
 -- can evolve without leaking plugin structure into user-facing integrations.
 function M.setup(opts)
   require("nvim_workspace.config").setup(opts)
+  require("nvim_workspace.core.lsp").watch()
   if opts and opts.session then
     require("nvim_workspace.session").setup(opts.session)
   end

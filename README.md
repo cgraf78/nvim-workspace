@@ -269,6 +269,11 @@ folder of the file, as in `$(dirname "$0")/../lib/common.sh`, or with a variable
 set to it. One that exists nowhere, such as `hooks/common.sh` in
 `load hooks/common.sh`, means the only one of the `shell.home_libraries` that ends with it.
 
+A language server that is still starting, or that knows nothing while it reads the
+project, is waited for in the background. After half a second a message says so, and after
+ten seconds another one that there is no answer. A server that has the question can still
+answer later. Moving the cursor, typing, or going to another window or file ends the wait.
+
 A search or a file that takes long does not block the editor for good: any key ends
 the wait and does nothing else, and after half a second a message says so. A
 repository that `large_root_detector` calls large is never searched with `rg`. The
@@ -283,6 +288,12 @@ require("nvim_workspace").setup({
     shell_filetypes = { "bash", "sh", "zsh" },
     shell_module = "nvim_workspace.shell",
     prefer_shell_for_home_paths = true,
+    -- The program of a server that something else than vim.lsp.enable() starts.
+    server_programs = { rust = "rust-analyzer" },
+    -- Go to a window that shows the file already.
+    reuse_win = true,
+    -- Several definitions, as for vim.lsp.buf.definition(). Without it: quickfix.
+    on_list = function(list) end,
   },
 })
 ```
