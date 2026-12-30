@@ -134,12 +134,18 @@ local function is_compiled(path)
     or magic == "\202\254\186\190"
 end
 
+-- The files that `pattern` matches in the folder `base`.
+local function glob_in(base, pattern)
+  local full = workspace().literal_pattern(base) .. pattern
+  local ok, matches = pcall(vim.fn.glob, full, false, true)
+  return ok and type(matches) == "table" and matches or {}
+end
+
 -- The pattern itself, or the scripts that it matches when there are compiled programs too.
 -- bashls reads those as shell text, which can keep it from answering for many seconds.
 local function script_patterns(base, pattern)
   local scripts, compiled = {}, false
-  local ok, matches = pcall(vim.fn.glob, base .. pattern, false, true)
-  for _, path in ipairs(ok and matches or {}) do
+  for _, path in ipairs(glob_in(base, pattern)) do
     if vim.fn.filereadable(path) == 1 then
       local relative = path:sub(#base + 1)
       if is_compiled(path) then
@@ -342,12 +348,8 @@ local function shell_file_globs()
   return shell_config().file_globs
 end
 
-local function append_glob(paths, pattern)
-  local ok, matches = pcall(vim.fn.glob, pattern, false, true)
-  if not ok or type(matches) ~= "table" then
-    return
-  end
-
+local function append_glob(paths, base, pattern)
+  local matches = glob_in(base, pattern)
   table.sort(matches)
   for _, path in ipairs(matches) do
     if vim.fn.filereadable(path) == 1 and not is_compiled(path) then
@@ -370,7 +372,7 @@ local function home_search_paths(root, path_prefix, without_programs)
   end
 
   for _, pattern in ipairs(without_programs and {} or config.home_globs) do
-    append_glob(paths, root .. "/" .. path_prefix .. pattern)
+    append_glob(paths, root .. "/" .. path_prefix, pattern)
   end
 
   for _, item in ipairs(config.home_dirs) do

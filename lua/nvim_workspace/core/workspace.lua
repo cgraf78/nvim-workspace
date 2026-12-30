@@ -26,8 +26,20 @@ M.vcs_markers = vcs_markers
 
 -- Expand user/env syntax and produce an absolute path without resolving
 -- symlinks. Use canonical() when realpath comparison is needed instead.
+--
+-- Never with vim.fn.expand(): most paths come from the disk, and a name is no pattern.
 function M.absolute_path(path)
-  return strip_trailing_slash(vim.fn.fnamemodify(vim.fn.expand(path), ":p"))
+  local function value(name)
+    return vim.env[name]
+  end
+  path = path:gsub("%${([%a_][%w_]*)}", value):gsub("%$([%a_][%w_]*)", value)
+  return strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+end
+
+-- `path` as a pattern for vim.fn.glob() that means only itself, to stand in front of the
+-- real pattern.
+function M.literal_pattern(path)
+  return (path:gsub("([^%w/._+@~\128-\255-])", "\\%1"))
 end
 
 local function path_contains(root, path)
@@ -146,13 +158,12 @@ function M.normalize(path)
     return home
   end
 
-  local expanded = vim.fn.expand(path)
-  local stat = uv.fs_stat(expanded)
+  local absolute = M.absolute_path(path)
+  local stat = uv.fs_stat(absolute)
   if stat and stat.type ~= "directory" then
-    expanded = vim.fs.dirname(expanded)
+    return vim.fs.dirname(absolute)
   end
-
-  return M.absolute_path(expanded)
+  return absolute
 end
 
 -- Resolve a normalized directory to its real filesystem location when possible.
@@ -169,7 +180,7 @@ end
 -- Missing files are handled as new buffers rooted at their existing parent.
 local function file_dir(name)
   local visible = home_visible_path(name)
-  local stat = uv.fs_stat(vim.fn.expand(visible))
+  local stat = uv.fs_stat(M.absolute_path(visible))
   if stat and stat.type == "directory" then
     return M.normalize(visible)
   end
@@ -283,6 +294,19 @@ function M.display(root)
   return normalized
 end
 
+-- The folder that the user typed. `*` and `?` can stand for the rest of a name.
+local function typed_dir(input)
+  local dir = M.normalize(input)
+  if input:find("[*?]") and not uv.fs_stat(dir) then
+    local pattern = M.literal_pattern(dir):gsub("\\([*?])", "%1")
+    local matches = vim.fn.glob(pattern, true, true)
+    if #matches == 1 then
+      return M.normalize(matches[1])
+    end
+  end
+  return dir
+end
+
 -- Shared directory prompt for UI surfaces that let the user re-scope a tool.
 -- Keep the normalize/schedule behavior here so pickers, Neo-tree, and future
 -- root-aware widgets do not each rediscover the same input teardown details.
@@ -297,7 +321,7 @@ function M.prompt_for_dir(default_root, callback, opts)
       return
     end
     vim.schedule(function()
-      callback(M.normalize(input))
+      callback(typed_dir(input))
     end)
   end)
 end

@@ -304,3 +304,35 @@ _assert_eq "shell: root_dir looks only at a file that answers, and answers only 
   "$(printf '0 0\n1 1\n1')" "$result"
 
 echo ""
+
+# A home and an overlay in a folder whose name is a pattern for Neovim's glob().
+odd="$tmp/a{b,c}[d]"
+odd_overlay="$odd/.workspace-extra/home"
+for odd_root in "$odd" "$odd_overlay"; do
+  mkdir -p "$odd_root/programs"
+  printf '#!/bin/sh\n' >"$odd_root/programs/script"
+  printf '\177ELF' >"$odd_root/programs/compiled"
+done
+mkdir -p "$odd/.workspace-extra/.git"
+_set_fixture_paths odd="$odd"
+result=$(_nvim_lua "
+  vim.env.HOME = fixture_paths.odd
+  package.loaded['nvim_workspace.core.workspace'] = nil
+  local home = fixture_paths.odd
+  require('nvim_workspace').setup({
+    workspace = { home_workspace_detector = function() return home end },
+    shell = {
+      home_files = {},
+      home_globs = { 'programs/*' },
+      overlay = { enabled = true, root_prefix = '.workspace-' },
+    },
+  })
+  local shell = require('nvim_workspace.shell')
+  for _, root in ipairs({ home, home .. '/.workspace-extra/home' }) do
+    local paths = shell.search_paths_for(root .. '/programs/script')
+    print(#paths, vim.fs.basename(paths[1] or 'nothing'))
+  end
+  print(shell.glob_for(home))
+")
+_assert_eq "shell: the name of a home is no part of a pattern" \
+  $'1 script\n1 script\nprograms/script' "$(tr '\t' ' ' <<<"$result")"
