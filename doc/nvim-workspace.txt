@@ -451,6 +451,12 @@ goto_shell_definition({bufnr}) ~
   Follow the shell symbol under the cursor when the current filetype is enabled
   for shell fallback.
 
+A path in a shell file can begin with the folder of the file, as in
+`$(dirname "$0")/../lib/common.sh` or `${BASH_SOURCE[0]%/*}/common.sh`, or with
+a variable that is set to such a folder above the cursor. A path with a folder in
+it that exists nowhere means the only library or shell file of HOME that ends with
+it.
+
 Navigation setup options:
 >
   require("nvim_workspace").setup({
