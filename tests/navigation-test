@@ -366,6 +366,8 @@ _follow_in_tree() {
         return message ~= nil or vim.api.nvim_buf_get_name(0) ~= start or vim.fn.line('.') < vim.fn.line('$')
       end)
       local name = vim.api.nvim_buf_get_name(0):sub(#fixture_paths.tree + 2)
+      -- The name of a folder ends with a slash only in some versions.
+      name = name:gsub('/\$', '')
       print(pair[2] .. ': ' .. (message or name .. ':' .. vim.fn.line('.')))
     end
     if vim.env.COUNT_CALLS then print('libraries listed ' .. calls .. ' times') end
@@ -599,7 +601,7 @@ _assert_eq "navigation: a path beside the file, and one that only a library has"
 . "\$(dirname "\$0")/../lib/common.sh": project/lib/common.sh:1
 . "\$(dirname "\$0")/helpers.sh": project/tests/helpers.sh:1
 . "\$(dirname "\$0")/none.sh": $missing
-ls "\$(dirname "\$0")/usr": project/tests/usr/:1
+ls "\$(dirname "\$0")/usr": project/tests/usr:1
 load shell/library.sh: .local/lib/shell/library.sh:1
 load copy/library.sh: .local/lib/shell/copy/library.sh:1
 load opy/library.sh: $missing
