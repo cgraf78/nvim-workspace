@@ -313,7 +313,10 @@ _follow_in_tree() {
         home_libraries = function(done)
           calls = calls + 1
           vim.defer_fn(function()
-            done({ '.local/lib/shell/library.sh', '.local/lib/shell/copy/library.sh' })
+            local libraries = { '.local/lib/shell/library.sh', '.local/lib/shell/copy/library.sh' }
+            done(libraries)
+            -- Only the first answer counts.
+            done(libraries)
           end, 20)
         end,
         overlay = { enabled = true, root_prefix = '.workspace-' },
@@ -495,6 +498,8 @@ _assert_eq "navigation: the server is asked first for a variable, and for a word
 result=$(AFTER_KEY='vim.cmd("normal! gg")' _follow_in_tree "{ '.bashrc', 'in_library', 0 }" nil)
 _assert_eq "navigation: a late answer does not take a user away who has gone on" \
   "in_library: .bashrc:1" "$result"
+result=$(AFTER_KEY='vim.fn.mode = function() return "i" end' _follow_in_tree "{ '.bashrc', 'in_library', 0 }" nil)
+_assert_eq "navigation: nor one who has begun to insert text" "in_library: .bashrc:2" "$result"
 
 # The same file under its name in HOME and in the overlay, with unsaved changes.
 ln -s "$extra/.config/shell/extra.sh" "$tree/.config/shell/linked.sh"

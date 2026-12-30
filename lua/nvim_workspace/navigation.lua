@@ -561,11 +561,12 @@ end
 
 -- The same in the rest of HOME.
 local function find_library_locations(symbol, bufnr, done)
-  local stopped, stop = false, nil
+  local stopped, answered, stop = false, false, nil
   find_libraries(bufnr, function(libraries)
-    if stopped then
+    if stopped or answered then
       return
     end
+    answered = true
     if libraries then
       stop = find_shell_locations(symbol, bufnr, done, libraries)
     else
@@ -815,7 +816,7 @@ local function request_lsp_definition(bufnr, on_empty)
 
   local win = vim.api.nvim_get_current_win()
   local cursor = vim.api.nvim_win_get_cursor(win)
-  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local tick, mode = vim.api.nvim_buf_get_changedtick(bufnr), vim.fn.mode()
   local tagname = vim.fn.expand("<cword>")
   local from = vim.fn.getpos(".")
   from[1] = bufnr
@@ -844,6 +845,7 @@ local function request_lsp_definition(bufnr, on_empty)
     -- What follows can take the user to another file. Not when they have gone on.
     if
       vim.api.nvim_get_current_win() ~= win
+      or vim.fn.mode() ~= mode
       or vim.api.nvim_buf_get_changedtick(bufnr) ~= tick
       or not vim.deep_equal(vim.api.nvim_win_get_cursor(win), cursor)
     then
@@ -929,9 +931,10 @@ local stop_background = function() end
 -- and stop when they do.
 local function in_background(win, bufnr)
   local cursor = vim.api.nvim_win_get_cursor(win)
-  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
+  local tick, mode = vim.api.nvim_buf_get_changedtick(bufnr), vim.fn.mode()
   local function still_there()
     return vim.api.nvim_win_is_valid(win)
+      and vim.fn.mode() == mode
       and vim.api.nvim_get_current_win() == win
       and vim.api.nvim_win_get_buf(win) == bufnr
       and vim.api.nvim_buf_get_changedtick(bufnr) == tick
