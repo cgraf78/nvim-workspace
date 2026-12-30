@@ -40,7 +40,7 @@ _assert_eq "normalize: file path scopes to parent directory" "$tmp/project/src" 
 
 # Names that Neovim's expand() and glob() take for patterns.
 odd="$tmp/odd"
-odd_names=('a{b,c}' 'a[b]c' 'a*' "it's" 'two words')
+odd_names=('a{b,c}' 'a[b]c' 'a*' "it's" 'two words' 'Foo (x)86' 'Foo b=c&d<e>f')
 for name in "${odd_names[@]}"; do
   mkdir -p "$odd/$name/lib"
   touch "$odd/$name/lib/file.sh"
@@ -65,7 +65,7 @@ result=$(_nvim_lua "
   end
   print(#names .. ' names')
 ")
-_assert_eq "paths: the name of a folder is no pattern" "5 names" "$result"
+_assert_eq "paths: the name of a folder is no pattern" "7 names" "$result"
 
 result=$(FOLDER=lib UNSET_FOLDER='' _nvim_lua "
   local workspace = require('nvim_workspace.core.workspace')
@@ -218,7 +218,7 @@ result=$(_nvim_lua "
   local workspace = require('nvim_workspace.core.workspace')
   vim.cmd.cd(vim.fn.fnameescape(fixture_paths.odd))
   vim.cmd.edit(vim.fn.fnameescape(fixture_paths.odd .. '/a[b]c/lib/file.sh'))
-  for _, name in ipairs({ 'two*', 'a{*', 'a?c', 'a*', 'none*', [[two\\ words]] }) do
+  for _, name in ipairs({ 'two*', 'a{*', 'a?c', 'a*', 'none*', [[two\\ words]], 'Foo (*', 'Foo b=c&d<e*' }) do
     local opened
     vim.ui.input = function(_, callback)
       callback(fixture_paths.odd .. '/' .. name)
@@ -231,16 +231,18 @@ result=$(_nvim_lua "
     end)
     print(vim.fs.basename(opened))
   end
-  vim.ui.input = function(_, callback)
-    callback('%:h')
+  for typed, below in pairs({ ['%:h'] = '', ['%:h/new'] = '/new' }) do
+    vim.ui.input = function(_, callback)
+      callback(typed)
+    end
+    workspace.prompt_for_dir(nil, function(root)
+      print(root == fixture_paths.odd .. '/a[b]c/lib' .. below)
+    end)
+    vim.wait(100)
   end
-  workspace.prompt_for_dir(nil, function(root)
-    print(root == fixture_paths.odd .. '/a[b]c/lib')
-  end)
-  vim.wait(100)
 ")
 _assert_eq "prompt_for_dir: a wildcard stands for the only folder that it matches" \
-  "$(printf '%s\n' 'two words' 'a{b,c}' 'a?c' 'a*' 'none*' 'two words' true)" "$result"
+  "$(printf '%s\n' 'two words' 'a{b,c}' 'a?c' 'a*' 'none*' 'two words' 'Foo (x)86' 'Foo b=c&d<e>f' true true)" "$result"
 
 result=$(_nvim_lua "
   local workspace = require('nvim_workspace.core.workspace')
@@ -258,7 +260,7 @@ result=$(_nvim_lua "
   vim.env.HOME = fixture_paths.odd .. '/two words'
   vim.fn.mkdir(vim.env.HOME .. '/in-home')
   vim.fn.writefile({}, fixture_paths.odd .. '/a-file')
-  for _, typed in ipairs({ 'a', 'two', 'a{', 'a*c', './two', 'two words/', 'none', '~', '~/in-h' }) do
+  for _, typed in ipairs({ 'a', 'two', 'a{', 'a*c', 'Foo (', 'Foo (x)8', 'Foo b=c&d<', './two', 'two words/', 'none', '~', '~/in-h' }) do
     print(typed .. ': ' .. table.concat(complete(typed), ' | ') .. '.')
   end
   local full = complete(fixture_paths.odd .. '/two')
@@ -270,6 +272,9 @@ a: a*/ | a[b]c/ | a{b,c}/.
 two: two words/.
 a{: a{b,c}/.
 a*c: a[b]c/ | a{b,c}/.
+Foo (: Foo (x)86/.
+Foo (x)8: Foo (x)86/.
+Foo b=c&d<: Foo b=c&d<e>f/.
 ./two: ./two words/.
 two words/: two words/in-home/ | two words/lib/.
 none: .

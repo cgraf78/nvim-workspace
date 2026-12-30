@@ -37,9 +37,10 @@ function M.absolute_path(path)
 end
 
 -- `path` as a pattern for vim.fn.glob() that means only itself, to stand in front of the
--- real pattern.
+-- real pattern. Only what has a meaning there: a backslash gives others, such as
+-- parentheses, one that they do not have without it.
 function M.literal_pattern(path)
-  return (path:gsub("([^%w/._+@~\128-\255-])", "\\%1"))
+  return (path:gsub("([%[%]{}`$'\"\\ %c*?])", "\\%1"))
 end
 
 local function path_contains(root, path)
@@ -302,8 +303,10 @@ end
 -- The folder that the user typed. It can begin with a name for a file, such as `%:h`, have
 -- a backslash before a space, and `*` and `?` for the rest of a name.
 local function typed_dir(input)
-  if input:find("^[%%#]") and not uv.fs_stat(input) then
-    input = vim.fn.expand(input)
+  local buffer, rest = input:match("^([%%#]%d*[:phtre.~]*)(.*)$")
+  if buffer and (rest == "" or rest:sub(1, 1) == "/") and not uv.fs_stat(input) then
+    local name = vim.fn.expand(buffer)
+    input = name ~= "" and name .. rest or input
   end
   local dir = M.normalize(input)
   if uv.fs_stat(dir) then
@@ -314,8 +317,8 @@ local function typed_dir(input)
     return unescaped
   end
   if input:find("[*?]") then
-    local matches = vim.fn.glob(wildcard_pattern(dir), true, true)
-    if #matches == 1 then
+    local ok, matches = pcall(vim.fn.glob, wildcard_pattern(dir), true, true)
+    if ok and #matches == 1 then
       return M.normalize(matches[1])
     end
   end
@@ -333,7 +336,8 @@ function M.complete_dir(lead)
   local parent = M.absolute_path(typed == "" and "." or typed)
   local pattern = M.literal_pattern(parent == "/" and "" or parent) .. "/"
   local found = {}
-  for _, dir in ipairs(vim.fn.glob(pattern .. wildcard_pattern(name) .. "*/", false, true)) do
+  local ok, dirs = pcall(vim.fn.glob, pattern .. wildcard_pattern(name) .. "*/", false, true)
+  for _, dir in ipairs(ok and dirs or {}) do
     found[#found + 1] = typed .. vim.fs.basename((dir:gsub("/+$", ""))) .. "/"
   end
   return found
