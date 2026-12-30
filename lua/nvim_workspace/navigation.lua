@@ -2,6 +2,7 @@ local M = {}
 
 local list = require("nvim_workspace.core.list")
 local lsp = require("nvim_workspace.core.lsp")
+local server_answer = require("nvim_workspace.core.answer")
 local shell_path = require("nvim_workspace.core.shell_path")
 local uv = require("nvim_workspace.core.uv")
 
@@ -22,6 +23,13 @@ local default_config = {
   shell_filetypes = default_shell_filetypes,
   shell_module = "nvim_workspace.shell",
   prefer_shell_for_home_paths = true,
+  -- The program of the server, by file type, where something else than vim.lsp.enable()
+  -- starts it.
+  server_programs = {},
+  -- Go to a window that shows the file already.
+  reuse_win = false,
+  -- Shows several definitions, as `on_list` of vim.lsp.buf.definition(). Quickfix without.
+  on_list = nil,
 }
 
 local function copy_set(value, fallback)
@@ -45,6 +53,9 @@ local function config()
     shell_filetypes = copy_set(raw.shell_filetypes, default_config.shell_filetypes),
     shell_module = raw.shell_module or default_config.shell_module,
     prefer_shell_for_home_paths = raw.prefer_shell_for_home_paths ~= false,
+    server_programs = raw.server_programs or default_config.server_programs,
+    reuse_win = raw.reuse_win == true,
+    on_list = raw.on_list,
   }
 end
 
@@ -69,14 +80,14 @@ local function supports_method(client, bufnr, method)
   return client.server_capabilities and client.server_capabilities.definitionProvider == true
 end
 
+local function definition_clients(bufnr)
+  return vim.tbl_filter(function(client)
+    return supports_method(client, bufnr, definition_method)
+  end, lsp.get_clients({ bufnr = bufnr }))
+end
+
 function M.has_lsp_definition(bufnr)
-  bufnr = bufnr or vim.api.nvim_get_current_buf()
-  for _, client in ipairs(lsp.get_clients({ bufnr = bufnr })) do
-    if supports_method(client, bufnr, definition_method) then
-      return true
-    end
-  end
-  return false
+  return #definition_clients(bufnr or vim.api.nvim_get_current_buf()) > 0
 end
 
 local function shell_identifier(symbol)
@@ -273,6 +284,72 @@ function M.file_location_at_cursor(bufnr)
   return (location_at_cursor(bufnr or vim.api.nvim_get_current_buf(), nil, true))
 end
 
+-- Whether something else than a file has its place in this window: a terminal or the list of
+-- a plugin. A page of the help leads to the next one. A window can also be bound to its buffer.
+local function is_special(win)
+  local kind = vim.bo[vim.api.nvim_win_get_buf(win)].buftype
+  local ok, bound = pcall(function()
+    return vim.wo[win].winfixbuf
+  end)
+  return not vim.tbl_contains({ "", "acwrite", "help" }, kind) or ok and bound
+end
+
+-- The window to show a buffer in, where `shows(bufnr)` tells which one it is, and whether it
+-- is new.
+local function window_for(shows, win)
+  if shows(vim.api.nvim_win_get_buf(win)) then
+    return win
+  end
+  local tab = vim.api.nvim_tabpage_list_wins(vim.api.nvim_win_get_tabpage(win))
+  if config().reuse_win then
+    for _, other in ipairs(vim.list_extend(vim.deepcopy(tab), vim.api.nvim_list_wins())) do
+      if vim.fn.win_gettype(other) == "" and shows(vim.api.nvim_win_get_buf(other)) then
+        return other
+      end
+    end
+  end
+  if not is_special(win) then
+    return win
+  end
+  for _, other in ipairs(vim.list_extend({ vim.fn.win_getid(vim.fn.winnr("#")) }, tab)) do
+    if other ~= 0 and vim.fn.win_gettype(other) == "" and not is_special(other) then
+      return other
+    end
+  end
+  vim.cmd("new")
+  return vim.api.nvim_get_current_win(), true
+end
+
+-- Leave the cursor in the window `win` for a place that `go()` opens, so that Ctrl-O and
+-- Ctrl-T lead back.
+local function leave(win, shows, go)
+  local from = vim.fn.getpos(".")
+  from[1] = vim.api.nvim_win_get_buf(win)
+  local tagname = vim.fn.expand("<cword>")
+  vim.cmd("normal! m'")
+  local function place()
+    local here = vim.api.nvim_get_current_win()
+    return { here, vim.api.nvim_win_get_buf(here), vim.api.nvim_win_get_cursor(here) }
+  end
+  local before = place()
+  local window, is_new = window_for(shows, win)
+  vim.api.nvim_set_current_win(window)
+  local ok, err = pcall(go, window)
+  if
+    is_new
+    and vim.api.nvim_win_is_valid(window)
+    and vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(window)) == ""
+  then
+    -- The file did not open, for example because it is open in another Neovim.
+    vim.api.nvim_win_close(window, true)
+    vim.api.nvim_set_current_win(win)
+  end
+  if tagname ~= "" and vim.api.nvim_win_is_valid(win) and not vim.deep_equal(place(), before) then
+    vim.fn.settagstack(win, { items = { { tagname = tagname, from = from } } }, "t")
+  end
+  assert(ok, err)
+end
+
 -- Edit exactly this path: a name is no pattern.
 local function edit_path(path)
   vim.cmd({ cmd = "edit", args = { path }, magic = { file = false, bar = false } })
@@ -304,6 +381,18 @@ local function edit_location(location)
     pcall(vim.api.nvim_win_set_cursor, 0, { location.line, location.col - 1 })
   end
   return true
+end
+
+-- What a key does with a location: as edit_location(), from the place of the cursor.
+local function jump_to(location)
+  local real = uv.fs_realpath(location.path)
+  leave(vim.api.nvim_get_current_win(), function(bufnr)
+    -- Only the names: the file of another window can be on a mount that does not answer.
+    local name = vim.api.nvim_buf_get_name(bufnr)
+    return name ~= "" and (name == location.path or name == real)
+  end, function()
+    edit_location(location)
+  end)
 end
 
 function M.goto_file_at_cursor(bufnr)
@@ -785,7 +874,7 @@ local function result_locations(result)
 end
 
 local function lsp_items(results)
-  local items = {}
+  local items, seen = {}, {}
   for client_id, response in pairs(results or {}) do
     local client = vim.lsp.get_client_by_id(client_id)
     local encoding = client and client.offset_encoding or "utf-16"
@@ -794,95 +883,71 @@ local function lsp_items(results)
       result_locations(response and response.result),
       encoding
     )
-    if ok then
-      vim.list_extend(items, converted)
+    for _, item in ipairs(ok and converted or {}) do
+      -- Two servers can know the same definition.
+      local key = ("%s:%s:%s"):format(item.filename or item.bufnr, item.lnum, item.col)
+      if not seen[key] then
+        seen[key] = true
+        items[#items + 1] = item
+      end
     end
   end
   return items
 end
 
-local function jump_to_lsp_items(items, win, tagname, from)
-  if #items == 0 or not vim.api.nvim_win_is_valid(win) then
-    return false
-  end
-
-  -- Preserve the default Neovim ergonomics even though the module cannot call
-  -- vim.lsp.buf.definition() directly: single locations jump immediately,
-  -- multiple locations open quickfix, and tag/jump state remains useful.
-  if #items == 1 then
-    local item = items[1]
-    local target = item.bufnr or vim.fn.bufadd(item.filename)
-
-    vim.api.nvim_win_call(win, function()
-      vim.cmd("normal! m'")
-      vim.fn.settagstack(
-        vim.fn.win_getid(win),
-        { items = { { tagname = tagname, from = from } } },
-        "t"
-      )
-      vim.bo[target].buflisted = true
-      vim.api.nvim_win_set_buf(win, target)
-      vim.api.nvim_win_set_cursor(win, { item.lnum, math.max((item.col or 1) - 1, 0) })
-      pcall(vim.cmd, "normal! zv")
-    end)
-    return true
-  end
-
-  vim.api.nvim_win_call(win, function()
-    vim.fn.setqflist({}, " ", { title = "LSP locations", items = items })
-    vim.cmd("botright copen")
-  end)
-  return true
-end
-
-local function request_lsp_definition(bufnr, on_empty)
-  local clients = vim.tbl_filter(function(client)
-    return supports_method(client, bufnr, definition_method)
-  end, lsp.get_clients({ bufnr = bufnr }))
-  if #clients == 0 then
-    return false
-  end
-
-  local win = vim.api.nvim_get_current_win()
-  local cursor = vim.api.nvim_win_get_cursor(win)
-  local tick, mode = vim.api.nvim_buf_get_changedtick(bufnr), vim.fn.mode()
-  local tagname = vim.fn.expand("<cword>")
-  local from = vim.fn.getpos(".")
-  from[1] = bufnr
+-- The request of one key.
+local function definition_request(win, bufnr)
+  local request = {}
 
   -- Query LSP directly instead of calling vim.lsp.buf.definition(). The built-in
   -- helper notifies and stops on empty results, while this dispatcher can still
   -- try path and shell-symbol fallbacks for valid but server-missed symbols.
-  vim.lsp.buf_request_all(bufnr, definition_method, function(client)
-    return vim.lsp.util.make_position_params(win, client.offset_encoding)
-  end, function(results)
-    -- Any asynchronous LSP response can outlive its original buffer/window.
-    -- Revalidate every handle before touching state so Ctrl-click/gd cannot
-    -- mutate a newly focused window after the user moved on.
-    if
-      not vim.api.nvim_buf_is_valid(bufnr)
-      or not vim.api.nvim_win_is_valid(win)
-      or vim.api.nvim_win_get_buf(win) ~= bufnr
-    then
+  function request.send(done)
+    local function params(client)
+      return vim.lsp.util.make_position_params(win, client and client.offset_encoding)
+    end
+    -- Neovim before 0.11 takes only one position for all servers.
+    local each = vim.fn.has("nvim-0.11") == 1
+    vim.lsp.buf_request_all(bufnr, definition_method, each and params or params(), done)
+  end
+
+  -- Preserve the default Neovim ergonomics even though the module cannot call
+  -- vim.lsp.buf.definition() directly: single locations jump immediately,
+  -- multiple locations open a list, and tag/jump state remains useful.
+  function request.jump(results)
+    local items = lsp_items(results)
+    if #items ~= 1 then
+      local title = "LSP locations"
+      if config().on_list then
+        config().on_list({
+          title = title,
+          items = items,
+          context = { bufnr = bufnr, method = definition_method },
+        })
+        return
+      end
+      vim.fn.setqflist({}, " ", { title = title, items = items })
+      vim.cmd("botright copen")
       return
     end
 
-    if jump_to_lsp_items(lsp_items(results), win, tagname, from) then
-      return
-    end
+    local item = items[1]
+    local target = item.bufnr or vim.fn.bufadd(item.filename)
+    vim.bo[target].buflisted = true
+    leave(win, function(shown)
+      return shown == target
+    end, function(window)
+      vim.api.nvim_win_set_buf(window, target)
+      local last = vim.api.nvim_buf_line_count(target)
+      vim.api.nvim_win_set_cursor(
+        window,
+        { math.min(item.lnum, last), math.max((item.col or 1) - 1, 0) }
+      )
+    end)
+    pcall(vim.cmd, "normal! zv")
+  end
 
-    -- What follows can take the user to another file. Not when they have gone on.
-    if
-      vim.api.nvim_get_current_win() ~= win
-      or vim.fn.mode() ~= mode
-      or vim.api.nvim_buf_get_changedtick(bufnr) ~= tick
-      or not vim.deep_equal(vim.api.nvim_win_get_cursor(win), cursor)
-    then
-      return
-    end
-    on_empty()
-  end)
-  return true
+  return request
 end
 
 -- The files that the steps of `goto` look at for this position, and those that they may
@@ -953,7 +1018,7 @@ local function go_to_library(continue, bufnr, missing, guess)
         end
       end
       if match and not several then
-        edit_location({ path = match, line = 1, col = 0 })
+        jump_to({ path = match, line = 1, col = 0 })
       else
         missing()
       end
@@ -976,7 +1041,7 @@ local function go_to_file(continue, bufnr, missing, guess)
       end
       local location, unknown = location_at_cursor(bufnr, may_look, guess)
       if location then
-        edit_location(location)
+        jump_to(location)
       elseif unknown then
         try({ unknown })
       else
@@ -990,14 +1055,26 @@ end
 -- Stops what goes on in the background for the last key.
 local stop_background = function() end
 
--- After an answer of the language server no key is being handled. Let the user go on,
--- and stop when they do.
+-- Not what the mouse does after a click.
+local function is_key(typed)
+  local name = typed and typed ~= "" and vim.fn.keytrans(typed) or ""
+  return name ~= ""
+    and not name:find("Mouse")
+    and not name:find("Release>")
+    and not name:find("Drag>")
+    and not name:find("ScrollWheel")
+    and name ~= "<Ignore>"
+end
+
+local typed_keys = vim.api.nvim_create_namespace("nvim_workspace_navigation")
+
+-- What takes longer than a key press may. Let the user go on, and stop when they do.
 local function in_background(win, bufnr)
   local cursor = vim.api.nvim_win_get_cursor(win)
-  local tick, mode = vim.api.nvim_buf_get_changedtick(bufnr), vim.fn.mode()
+  local tick, mode = vim.api.nvim_buf_get_changedtick(bufnr), vim.fn.mode(1)
   local function still_there()
     return vim.api.nvim_win_is_valid(win)
-      and vim.fn.mode() == mode
+      and vim.fn.mode(1) == mode
       and vim.api.nvim_get_current_win() == win
       and vim.api.nvim_win_get_buf(win) == bufnr
       and vim.api.nvim_buf_get_changedtick(bufnr) == tick
@@ -1011,6 +1088,7 @@ local function in_background(win, bufnr)
     local function finished()
       stopped = true
       stop_background = function() end
+      vim.on_key(nil, typed_keys)
       pcall(vim.api.nvim_del_augroup_by_id, group)
     end
     stop_background = function()
@@ -1019,31 +1097,71 @@ local function in_background(win, bufnr)
         stop()
       end
     end
-    vim.api.nvim_create_autocmd({
-      "CursorMoved",
-      "InsertEnter",
-      "TextChanged",
-      "BufEnter",
-      "WinEnter",
-      "VimLeavePre",
-    }, {
+    local function check()
+      if not stopped and not still_there() then
+        stop_background()
+      end
+    end
+    vim.api.nvim_create_autocmd({ "CursorMoved", "TextChanged" }, {
+      group = group,
+      callback = check,
+    })
+    vim.api.nvim_create_autocmd({ "BufEnter", "WinEnter" }, {
+      group = group,
+      -- Later: plugins go to another window for a moment.
+      callback = vim.schedule_wrap(check),
+    })
+    -- Whatever the cursor does: back in Normal mode, it can be where it was. A plugin can do
+    -- the same in another file.
+    vim.api.nvim_create_autocmd({ "InsertEnter", "ModeChanged", "BufWritePre" }, {
       group = group,
       callback = function(args)
-        if args.event == "VimLeavePre" or not still_there() then
+        if args.buf == bufnr then
           stop_background()
         end
       end,
     })
-    stop = start(function(answer)
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = group,
+      callback = function()
+        stop_background()
+      end,
+    })
+    -- Half of a command changes nothing yet, and its other half must not reach another file.
+    -- Before 0.11, Neovim does not tell what was typed.
+    vim.on_key(function(_, typed)
+      if is_key(typed) then
+        stop_background()
+      end
+    end, typed_keys)
+    stop = start(function(...)
       if stopped then
         return
       end
       finished()
       if still_there() then
-        finish(answer)
+        finish(...)
       end
     end)
+    -- It has ended within start().
+    if stopped then
+      stop = nil
+    end
   end
+end
+
+-- Neovim's own `gd`: the first place of the word in this file. Returns whether it has moved
+-- the cursor. It searches, but what the user searches for stays as it was.
+local function goto_in_file()
+  local forward = vim.v.searchforward
+  local before = vim.api.nvim_win_get_cursor(0)
+  pcall(vim.cmd, "silent keeppatterns normal! gd")
+  vim.v.searchforward = forward
+  if vim.deep_equal(vim.api.nvim_win_get_cursor(0), before) then
+    return false
+  end
+  pcall(vim.cmd, "normal! zv")
+  return true
 end
 
 -- `goto` is a Lua keyword in newer parsers. Keep the public key stable while
@@ -1055,6 +1173,18 @@ M["goto"] = function()
   local elsewhere
   local variable = shell_filetype(bufnr) and on_variable(bufnr)
   stop_background()
+
+  if vim.bo[bufnr].buftype == "quickfix" then
+    -- What Enter does there.
+    pcall(vim.cmd, "normal! \r")
+    return
+  end
+  if vim.fn.getcmdwintype() ~= "" then
+    -- No other file can be opened from there.
+    goto_in_file()
+    return
+  end
+  local request = definition_request(win, bufnr)
 
   -- Runs one of the two searches: `finish(locations)`.
   local function search_shell(continue, find, finish)
@@ -1091,13 +1221,10 @@ M["goto"] = function()
   local function go_to_one(locations, missing)
     local location, reason = choose_location(locations, bufnr)
     if location then
-      edit_location(location)
+      jump_to(location)
       return
     end
-    if reason ~= "missing" then
-      ambiguous = true
-      notify("multiple shell definitions found for " .. vim.fn.expand("<cword>"))
-    end
+    ambiguous = ambiguous or reason ~= "missing"
     missing()
   end
 
@@ -1142,57 +1269,115 @@ M["goto"] = function()
     search_libraries(continue, function(locations)
       local named = named_location(locations, bufnr)
       if named then
-        edit_location(named)
+        jump_to(named)
       else
         missing()
       end
     end)
   end
 
-  local function report_missing(lsp_empty)
-    if too_large then
+  -- After the message that there is no answer, this would be a second one.
+  local told = false
+
+  local function report_missing()
+    if told then
+      return
+    end
+    if ambiguous then
+      notify("multiple shell definitions found for " .. vim.fn.expand("<cword>"))
+    elseif too_large then
       notify(
         "No definition found in the search index, and this repository is too large to "
           .. "search without one. Try the text picker (:WorkspaceGrep).",
         vim.log.levels.INFO
       )
-    elseif lsp_empty then
+    elseif #definition_clients(bufnr) > 0 then
       notify("No locations found", vim.log.levels.INFO)
-    else
+    elseif not goto_in_file() then
       notify(
         'method "textDocument/definition" is not supported by any server activated for this buffer'
       )
     end
   end
 
-  local function last_step(continue, lsp_empty)
+  -- Ask the language servers, and go where they say or call `missing`. A patient question
+  -- waits also for a server that is still starting, or that does not know the project yet.
+  local function ask(patient, missing)
+    in_background(win, bufnr)(
+      function(done)
+        return server_answer.ask({
+          patient = patient,
+          clients = function()
+            return definition_clients(bufnr)
+          end,
+          coming = function()
+            return lsp.coming(bufnr, config().server_programs)
+          end,
+          request = request.send,
+          found = function(results)
+            return #lsp_items(results) > 0
+          end,
+          late = function(name)
+            if ambiguous or too_large then
+              report_missing()
+            elseif not told then
+              notify("No answer from " .. (name ~= "" and name or "the language server"))
+            end
+            told = true
+          end,
+        }, done)
+      end,
+      nil,
+      function(results)
+        if results and next(results) then
+          request.jump(results)
+        elseif results then
+          missing()
+        end
+      end
+    )
+  end
+
+  -- A server can still have the answer. Everything that needs no server has been tried.
+  local function wait_for_server()
+    local waits = lsp.coming(bufnr, config().server_programs) ~= nil
+    for _, client in ipairs(definition_clients(bufnr)) do
+      waits = waits or lsp.is_busy(client)
+    end
+    if not waits then
+      report_missing()
+      return
+    end
+    ask(true, report_missing)
+  end
+
+  local function last_step(continue)
     shell_definition(continue, function()
-      library_definition(continue, function()
-        report_missing(lsp_empty)
-      end)
+      library_definition(continue, wait_for_server)
     end)
   end
 
-  local function fallback(continue, lsp_empty)
+  local function fallback(continue)
     local before = path_first and { shell_path_at_cursor(bufnr) } or {}
     local now = path_first and { shell_path_at_cursor(bufnr, true) } or {}
     -- Already tried, unless a directive put it off.
     if path_first and before[1] == now[1] and before[2] == now[2] then
-      last_step(continue, lsp_empty)
+      last_step(continue)
       return
     end
     go_to_file(continue, bufnr, function()
-      last_step(continue, lsp_empty)
+      last_step(continue)
     end, true)
   end
 
   local function ask_server()
-    local asked = request_lsp_definition(bufnr, function()
-      fallback(in_background(win, bufnr), true)
-    end)
-    if not asked then
-      fallback(in_key_press, false)
+    if #definition_clients(bufnr) == 0 then
+      fallback(in_key_press)
+      return
     end
+    ask(false, function()
+      fallback(in_background(win, bufnr))
+    end)
   end
 
   -- Configured HOME shell paths use a bounded local index that is often faster
@@ -1205,7 +1390,7 @@ M["goto"] = function()
     -- The file itself comes before all others.
     local own = lines_defining(vim.fn.expand("<cword>"), bufnr)
     if #own == 1 then
-      edit_location({ path = vim.api.nvim_buf_get_name(bufnr), line = own[1], col = 1 })
+      jump_to({ path = vim.api.nvim_buf_get_name(bufnr), line = own[1], col = 1 })
       return
     end
     if #own > 1 then
@@ -1232,6 +1417,10 @@ end
 -- Prefer this alias in host configs. It avoids Lua keyword syntax friction while
 -- preserving the original `goto` key for callers that already use bracket form.
 M.follow = M["goto"]
+
+-- `follow()` ends with the first place in the file, as Neovim's own `gd`. A config that is
+-- newer than this module can ask before it gives `gd` to it.
+M.finds_in_file = true
 
 local function move_to_mouse(pos)
   pos = pos or vim.fn.getmousepos()

@@ -417,6 +417,13 @@ follow() ~
   shell-symbol lookup when the language server has no target. Use bracket syntax
   because `goto` is a Lua keyword in newer parsers.
 
+  A language server that is still starting, or that knows nothing while it reads
+  the project, is waited for, up to ten seconds. After half a second a message
+  says so. The jump comes with the answer, unless the user has gone on: moved the
+  cursor, begun to type, or gone to another window or file. Where no server is
+  coming, the first place of the word in the file is the last try, as with
+  Neovim's own |gd|. It leaves the last search pattern as it was.
+
   Any key ends a search that takes long, and does nothing else. A repository that
   `large_root_detector` calls large is not searched: the registered grep sources
   are asked for the definition of a shell function.
@@ -466,8 +473,17 @@ Navigation setup options:
       shell_module = "nvim_workspace.shell",
       prefer_shell_for_home_paths = true,
       notify_title = "navigation",
+      server_programs = { rust = "rust-analyzer" },
+      reuse_win = true,
+      on_list = function(list) end,
     },
   })
 <
+  `server_programs` has the program of the language server for each type of file
+  whose server something else than |vim.lsp.enable()| starts. Neovim does not
+  know that one is coming.
+  `reuse_win` goes to a window that shows the file already. `on_list` gets
+  several definitions, like the option of |vim.lsp.buf.definition()|; without it
+  they are in the quickfix list.
 
 vim:tw=78:ts=8:ft=help:norl:

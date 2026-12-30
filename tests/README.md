@@ -10,6 +10,8 @@ one plugin area with shell-driven Neovim/Lua fixtures.
 - `workspace-test` and `recent-test` cover core workspace state.
 - `picker-test`, `navigation-test`, `session-test`, `shell-test`,
   `lazygit-test`, and `neo-tree-test` cover integrations.
+- `waiting-test` covers keys that come before the answer of a language server, with one
+  case for each way in which the wait can end.
 
 Keep tests independent of the developer's real Neovim config. Use explicit
 runtime paths, temporary workspaces, and fixture repositories when a case needs

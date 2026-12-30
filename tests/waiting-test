@@ -1,0 +1,958 @@
+#!/usr/bin/env bash
+# waiting-test - a key that comes before its language server waits for it.
+
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
+set -eo pipefail
+
+# shellcheck source=tests/helpers.sh
+. "$(dirname "$0")/helpers.sh"
+
+if [[ "$(NVIM_LOG_FILE=/dev/null nvim --headless -u NONE -i NONE -c 'lua io.stdout:write(vim.fn.has("nvim-0.11"))' -c 'qa!' 2>/dev/null)" != 1 ]]; then
+  echo "skip: needs Neovim 0.11"
+  exit 0
+fi
+
+tmp=$(_realpath "$(_tmpdir)")
+trap 'rm -rf -- "$tmp"' EXIT
+printf 'word\nother word\ntarget\nmore\n' >"$tmp/start.txt"
+printf 'one\ntwo\nthree\n' >"$tmp/there.txt"
+printf 'one\ntwo\nthree\n' >"$tmp/there-too.txt"
+_set_fixture_paths "tmp=$tmp"
+
+# Language servers in this process, and a clock that can be turned.
+# shellcheck disable=SC2016 # Lua
+setup='
+vim.o.hidden = true
+vim.o.showmode = false
+local uv = require("nvim_workspace.core.uv")
+local offset, clock = 0, uv.hrtime
+local fake = setmetatable({ hrtime = function() return clock() + offset * 1e6 end }, { __index = uv })
+package.loaded["nvim_workspace.core.uv"] = fake
+local function later(ms) offset = offset + ms end
+
+local setup = {}
+local function configure(navigation)
+  require("nvim_workspace").setup({ navigation = navigation or {} })
+end
+configure()
+local follow = require("nvim_workspace.navigation").follow
+
+-- What the user is told: notes, and the message while a key waits.
+local notes, shown = {}, {}
+vim.notify = function(text) notes[#notes + 1] = text end
+local echo = vim.api.nvim_echo
+vim.api.nvim_echo = function(chunks, history, options)
+  shown[#shown + 1] = chunks[1][1]
+  return echo(chunks, history, options)
+end
+
+local function edit(name)
+  vim.cmd.edit({ args = { fixture_paths.tmp .. "/" .. name } })
+end
+edit("start.txt")
+-- Long ago, unless a test says otherwise.
+vim.bo.filetype = "made"
+later(60000)
+local start = vim.api.nvim_get_current_buf()
+
+-- A definition in line `line` of a file.
+local function at(name, line)
+  local position = { line = line - 1, character = 0 }
+  return { uri = vim.uri_from_fname(fixture_paths.tmp .. "/" .. name), range = { start = position, ["end"] = position } }
+end
+
+-- `init(answer)` and `define(answer)` answer now, later or never. Returns the client id.
+local function serve(name, init, define, bufnr)
+  local server = { asked = 0 }
+  local function rpc(dispatchers)
+    local closing, last = false, 0
+    local function stop(code)
+      if not closing then
+        closing = true
+        vim.schedule(function() dispatchers.on_exit(code or 0, 0) end)
+      end
+    end
+    server.die = stop
+    return {
+      request = function(method, _, callback, sent)
+        last = last + 1
+        local id = last
+        local function answer(result, err)
+          vim.schedule(function()
+            if not closing then
+              callback(err, result)
+              if sent then sent(id) end
+            end
+          end)
+        end
+        if method == "initialize" then
+          init(function(err)
+            answer({ capabilities = { definitionProvider = define and true or false } }, err)
+          end)
+        elseif method == "textDocument/definition" then
+          server.asked = server.asked + 1
+          define(answer, server.asked)
+        else
+          answer(nil)
+        end
+        return true, id
+      end,
+      notify = function(method)
+        if method == "exit" then stop() end
+        return true
+      end,
+      is_closing = function() return closing end,
+      terminate = function() stop() end,
+    }
+  end
+  server.id = vim.lsp.start({ name = name, cmd = rpc, root_dir = fixture_paths.tmp }, {
+    bufnr = bufnr or start, reuse_client = function() return false end,
+  })
+  function server.progress(kind, token)
+    vim.lsp.handlers["$/progress"](nil, { token = token or 1, value = { kind = kind, title = "Loading" } },
+      { client_id = server.id, method = "$/progress" })
+  end
+  return server
+end
+local function at_once(answer) answer() end
+local function never() end
+
+-- A server that is there, and has been for a while.
+local function ready(name, define, bufnr)
+  local server = serve(name, at_once, define, bufnr)
+  assert(vim.wait(2000, function()
+    local client = vim.lsp.get_client_by_id(server.id)
+    return client and client.initialized
+  end, 1), "the server does not start")
+  vim.wait(10)
+  later(60000)
+  return server
+end
+
+local function place()
+  local name = vim.fs.basename(vim.api.nvim_buf_get_name(0))
+  return name .. ":" .. vim.fn.line(".")
+end
+local function wait_for(what)
+  return vim.wait(3000, what, 1)
+end
+local function moved() return place() ~= "start.txt:1" end
+local function noted() return #notes > 0 end
+-- For what must not happen.
+local function settle() vim.wait(450) end
+local function report_notes() print(place() .. " | " .. table.concat(notes, ",")) end
+local function report()
+  print(place() .. " | " .. table.concat(shown, ",") .. " | " .. table.concat(notes, ","))
+end
+'
+_waiting() {
+  _nvim_lua "$setup$1"
+}
+_case() {
+  _assert_eq "waiting: $1" "$2" "$(_waiting "$3")"
+}
+no_server='method "textDocument/definition" is not supported by any server activated for this buffer'
+
+# --- The answer comes -------------------------------------------------------
+
+_case "a server that is still starting" "there.txt:2 | Waiting for slow ..., | " '
+  local go
+  serve("slow", function(answer) go = answer end, function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  later(600)
+  wait_for(function() return #shown > 0 end)
+  go()
+  wait_for(moved)
+  report()
+'
+_case "one that starts quickly shows no message" "there.txt:2 |  | " '
+  local go
+  serve("quick", function(answer) go = answer end, function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  go()
+  wait_for(moved)
+  report()
+'
+_case "one that knows nothing while it reads the project" "there.txt:3 | Waiting for busy ..., | " '
+  local server = ready("busy", function(answer, count) answer(count >= 3 and at("there.txt", 3) or nil) end)
+  server.progress("begin")
+  follow()
+  for _ = 1, 4 do
+    vim.wait(250, moved)
+    later(1100)
+  end
+  wait_for(moved)
+  report()
+'
+_case "one that has just started, and is not busy yet" "there.txt:3 |  | " '
+  local server = serve("fresh", at_once, function(answer, count) answer(count > 1 and at("there.txt", 3) or nil) end)
+  wait_for(function() return #vim.lsp.get_clients() > 0 end)
+  follow()
+  wait_for(function() return server.asked == 1 end)
+  vim.wait(20)
+  wait_for(moved)
+  report()
+'
+_case "one that is not busy for a moment between two parts of its work" "there.txt:3 | " '
+  local known
+  local server = ready("parts", function(answer) answer(known and at("there.txt", 3) or nil) end)
+  server.progress("begin", 1)
+  follow()
+  vim.wait(250)
+  server.progress("end", 1)
+  vim.wait(250)
+  server.progress("begin", 2)
+  vim.wait(250)
+  known = true
+  later(1100)
+  wait_for(moved)
+  print(place() .. " | " .. table.concat(notes, ","))
+'
+_case "one whose last empty answer came just before it was done" "there.txt:3 | " '
+  local done
+  local server = ready("done", function(answer) answer(done and at("there.txt", 3) or nil) end)
+  server.progress("begin")
+  follow()
+  vim.wait(250)
+  done = true
+  server.progress("end")
+  later(1100)
+  wait_for(moved)
+  print(place() .. " | " .. table.concat(notes, ","))
+'
+_case "one that says that the text has just changed" "there.txt:2 |  | " '
+  ready("changed", function(answer, count)
+    if count < 3 then
+      answer(nil, { code = -32801, message = "content modified" })
+    else
+      answer(at("there.txt", 2))
+    end
+  end)
+  follow()
+  wait_for(moved)
+  report()
+'
+_case "a second server that comes while the first has not answered" "there.txt:2 | " '
+  local first
+  ready("first", function(answer) first = answer end)
+  follow()
+  wait_for(function() return first end)
+  serve("second", at_once, function(answer) answer(at("there.txt", 2)) end)
+  -- Now with both: the old question is lost.
+  local before = first
+  wait_for(function() return first ~= before end)
+  before(at("there-too.txt", 3))
+  settle()
+  first(nil)
+  wait_for(moved)
+  print(place() .. " | " .. table.concat(notes, ","))
+'
+_case "a second key instead of the first" "there.txt:2 | 1" '
+  local go
+  local server = serve("slow", function(answer) go = answer end, function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  follow()
+  go()
+  wait_for(moved)
+  settle()
+  print(place() .. " | " .. server.asked)
+'
+
+# --- The user goes on -------------------------------------------------------
+
+# $1: description, $2: what the user does, $3: where the cursor is then
+_goes_on() {
+  _case "$1 ends it" "$3 | Waiting for slow ..., | " "
+    local go
+    serve('slow', function(answer) go = answer end, function(answer) answer(at('there.txt', 2)) end)
+    follow()
+    later(600)
+    wait_for(function() return #shown > 0 end)
+    $2
+    vim.wait(20)
+    go()
+    settle()
+    if vim.fn.mode(1) ~= 'n' then vim.api.nvim_feedkeys(vim.keycode('<Esc>'), 'xt', false) end
+    settle()
+    report()
+  "
+}
+_goes_on "moving the cursor" "vim.cmd('normal! jj') vim.api.nvim_exec_autocmds('CursorMoved', {})" "start.txt:3"
+_goes_on "another file" "edit('there-too.txt')" "there-too.txt:1"
+_goes_on "another window" "vim.cmd.new()" ":1"
+_goes_on "the same file in another window" "vim.cmd.split()" "start.txt:1"
+_goes_on "typing" "vim.api.nvim_feedkeys('ix', 'xt', false)" "start.txt:1"
+_goes_on "a command line" "vim.api.nvim_feedkeys(':' .. vim.keycode('<Esc>'), 'xt', false)" "start.txt:1"
+_goes_on "a selection" "vim.api.nvim_feedkeys('v', 'xt', false)" "start.txt:1"
+_goes_on "an operator" "vim.api.nvim_feedkeys('d' .. vim.keycode('<Esc>'), 'xt', false)" "start.txt:1"
+_goes_on "saving" "vim.cmd('silent write')" "start.txt:1"
+_goes_on "a change from elsewhere" \
+  "vim.api.nvim_buf_set_lines(0, 3, 4, false, { 'new' }) vim.api.nvim_exec_autocmds('TextChanged', {})" "start.txt:1"
+_goes_on "closing the file" "vim.cmd('bwipeout!')" ":1"
+
+# $1: description, $2: Lua in the meantime, with `typed(keys)`
+_goes_on_waiting() {
+  _case "$1 does not end it" "there.txt:2 | " "
+    local go
+    serve('slow', function(answer) go = answer end, function(answer) answer(at('there.txt', 2)) end)
+    follow()
+    local function typed(keys) vim.api.nvim_feedkeys(vim.keycode(keys), 'xt', false) end
+    $2
+    vim.wait(20)
+    go()
+    wait_for(moved)
+    print(place() .. ' | ' .. table.concat(notes, ','))
+  "
+}
+_goes_on_waiting "the mouse that moves" "typed('<MouseMove>')"
+_goes_on_waiting "the mouse wheel, where the cursor stays" "vim.o.mousescroll = 'ver:0' typed('<ScrollWheelDown>')"
+_goes_on_waiting "the mouse button that comes up" "typed('<C-LeftRelease>')"
+_goes_on_waiting "a plugin that saves another file" \
+  "local other = vim.fn.bufadd(fixture_paths.tmp .. '/other.txt') vim.fn.bufload(other)
+    vim.api.nvim_buf_call(other, function() vim.cmd('silent write') end)"
+_goes_on_waiting "a plugin that selects something in another file" \
+  "vim.api.nvim_buf_call(vim.api.nvim_create_buf(false, true), function() vim.cmd('normal! v' .. vim.keycode('<Esc>')) end)"
+_goes_on "half a command" "vim.api.nvim_feedkeys('\"a', 'xt', false)" "start.txt:1"
+
+_case "a window that a plugin uses for a moment does not end it" "there.txt:2 | " '
+  local go
+  serve("slow", function(answer) go = answer end, function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  local here = vim.api.nvim_get_current_win()
+  vim.cmd.new()
+  vim.cmd.close()
+  vim.api.nvim_set_current_win(here)
+  vim.wait(20)
+  go()
+  wait_for(moved)
+  print(place() .. " | " .. table.concat(notes, ","))
+'
+_case "quitting does not wait" "true" '
+  serve("slow", never, function() end)
+  follow()
+  local begun = clock()
+  vim.api.nvim_create_autocmd("VimLeave", { callback = function() print(clock() - begun < 1e9) end })
+'
+
+# --- No answer --------------------------------------------------------------
+
+_case "ten seconds, then one message" "start.txt:1 | Waiting for slow ..., | No answer from slow" '
+  serve("slow", never, function() end)
+  follow()
+  later(600)
+  wait_for(function() return #shown > 0 end)
+  later(9500)
+  wait_for(noted)
+  settle()
+  report()
+'
+_case "a server that never answers the question is one of these" "start.txt:1 | Waiting for mute ..., | No answer from mute" '
+  ready("mute", never)
+  follow()
+  later(600)
+  wait_for(function() return #shown > 0 end)
+  later(9500)
+  wait_for(noted)
+  report()
+'
+_case "nothing is said before that" "0" '
+  serve("slow", never, function() end)
+  follow()
+  later(9000)
+  settle()
+  print(#notes)
+'
+_case "with several servers, the message names all that could have answered" "No answer from good, mute" '
+  ready("good", function(answer) answer(nil) end)
+  ready("mute", never)
+  follow()
+  later(10100)
+  wait_for(noted)
+  print(table.concat(notes, ","))
+'
+_case "an answer that comes later still counts" "there.txt:2 | No answer from late" '
+  local go
+  ready("late", function(answer) go = answer end)
+  follow()
+  wait_for(function() return go end)
+  later(12000)
+  wait_for(noted)
+  settle()
+  go(at("there.txt", 2))
+  wait_for(moved)
+  report_notes()
+'
+_case "a late answer that there is nothing leads to the file at the cursor" "there.txt:1 | No answer from late" '
+  local go
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "there.txt" })
+  ready("late", function(answer) go = answer end)
+  follow()
+  wait_for(function() return go end)
+  later(12000)
+  wait_for(noted)
+  go(nil)
+  wait_for(moved)
+  report_notes()
+'
+_case "and ten more seconds for a server that is busy then are no second message" "start.txt:1 | No answer from late | true" '
+  local go
+  local server = ready("late", function(answer) if go then answer(nil) else go = answer end end)
+  follow()
+  wait_for(function() return go end)
+  later(12000)
+  wait_for(noted)
+  server.progress("begin")
+  go(nil)
+  wait_for(function() return server.asked > 1 end)
+  later(10100)
+  settle()
+  print(place() .. " | " .. table.concat(notes, ",") .. " | " .. tostring(server.asked > 1))
+'
+_case "after a long pause of the editor, only the last message comes" "No answer from late |  | " '
+  ready("late", never)
+  follow()
+  later(12000)
+  wait_for(noted)
+  settle()
+  print(table.concat(notes, ",") .. " | " .. table.concat(shown, ",") .. " | ")
+'
+printf 'twice() {\n  :\n}\n' >"$tmp/one.sh"
+cp "$tmp/one.sh" "$tmp/two.sh"
+# A stand-in for `rg`, so that the case does not depend on an installed one.
+mkdir "$tmp/bin"
+{
+  echo '#!/bin/sh'
+  for file in one two; do
+    printf "echo '%s'\n" "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"$tmp/$file.sh\"},\"lines\":{\"text\":\"twice() {\"},\"line_number\":1,\"submatches\":[{\"start\":0,\"end\":9}]}}"
+  done
+} >"$tmp/bin/rg"
+chmod +x "$tmp/bin/rg"
+_case "what the search for a shell function has found is said instead" "multiple shell definitions found for twice" '
+  vim.env.PATH = fixture_paths.tmp .. "/bin:" .. vim.env.PATH
+  edit("main.sh")
+  vim.bo.filetype = "sh"
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "twice" })
+  local server = ready("busy", function(answer) answer(nil) end, 0)
+  server.progress("begin")
+  follow()
+  wait_for(function() return server.asked > 1 end)
+  later(10100)
+  wait_for(noted)
+  settle()
+  print(table.concat(notes, ","))
+'
+_case "unless the user has gone on" "start.txt:3 | No answer from late" '
+  local go
+  ready("late", function(answer) go = answer end)
+  follow()
+  wait_for(function() return go end)
+  later(12000)
+  wait_for(noted)
+  vim.cmd("normal! jj")
+  vim.api.nvim_exec_autocmds("CursorMoved", {})
+  go(at("there.txt", 2))
+  settle()
+  report_notes()
+'
+_case "and an empty one is no second message" "start.txt:1 | No answer from late" '
+  local go
+  ready("late", function(answer) go = answer end)
+  follow()
+  wait_for(function() return go end)
+  later(12000)
+  wait_for(noted)
+  go(nil)
+  settle()
+  report_notes()
+'
+_case "a project that takes longer is waited for again" "there.txt:3 | No answer from large" '
+  local known
+  local server = ready("large", function(answer) answer(known and at("there.txt", 3) or nil) end)
+  server.progress("begin")
+  follow()
+  vim.wait(250)
+  later(10100)
+  wait_for(noted)
+  follow()
+  vim.wait(250)
+  known = true
+  later(1100)
+  wait_for(moved)
+  report_notes()
+'
+_case "but not for ever" "No locations found | 1" '
+  local server = ready("endless", function(answer) answer(nil) end)
+  server.progress("begin")
+  require("nvim_workspace.core.lsp").is_busy(vim.lsp.get_client_by_id(server.id))
+  later(300000)
+  follow()
+  wait_for(noted)
+  print(table.concat(notes, ",") .. " | " .. server.asked)
+'
+_case "errors that mean \"ask again\" do not go on for ever" "No locations found | 6" '
+  local server = ready("changing", function(answer) answer(nil, { code = -32802, message = "cancelled" }) end)
+  follow()
+  wait_for(noted)
+  print(table.concat(notes, ",") .. " | " .. server.asked)
+'
+_case "a key that nobody waits for any more is not looked at" "0" '
+  local before = vim.on_key()
+  local go
+  serve("slow", function(answer) go = answer end, function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  assert(vim.on_key() == before + 1)
+  go()
+  wait_for(moved)
+  print(vim.on_key() - before)
+'
+_case "a server that has run for long is asked once" "No locations found | 1" '
+  local server = ready("old", function(answer) answer(nil) end)
+  follow()
+  wait_for(noted)
+  print(table.concat(notes, ",") .. " | " .. server.asked)
+'
+_case "no timer is left" "0" '
+  local function timers()
+    local count = 0
+    vim.uv.walk(function(handle)
+      if handle:get_type() == "timer" and handle:is_active() then count = count + 1 end
+    end)
+    return count
+  end
+  ready("one", function(answer) answer(nil) end)
+  local before = timers()
+  for _ = 1, 3 do
+    follow()
+    wait_for(function() return #notes > 0 end)
+    notes = {}
+  end
+  -- The helper that looks at files has a moment to end.
+  vim.wait(8000, function() return timers() <= before end, 20)
+  print(math.max(timers() - before, 0))
+'
+_case "a word without a definition does not wait for a server that was ready before" "No locations found | 1" '
+  local server = ready("checks", function(answer, count) answer(count == 1 and at("start.txt", 1) or nil) end)
+  follow()
+  wait_for(function() return server.asked == 1 end)
+  vim.wait(50)
+  server.progress("begin")
+  follow()
+  wait_for(noted)
+  print(table.concat(notes, ",") .. " | " .. server.asked - 1)
+'
+_case "but for one that has shown a definition while it was still loading" "there.txt:3 | " '
+  local server = ready("loads", function(answer, count)
+    answer(count == 1 and at("start.txt", 1) or count > 2 and at("there.txt", 3) or nil)
+  end)
+  server.progress("begin")
+  follow()
+  wait_for(function() return server.asked == 1 end)
+  vim.wait(50)
+  follow()
+  vim.wait(250)
+  later(600)
+  wait_for(moved)
+  print(place() .. " | " .. table.concat(notes, ","))
+'
+_case "a server that cannot start" "start.txt:1 | $no_server" '
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  local server = serve("broken", never, function() end)
+  follow()
+  vim.wait(250)
+  server.die(1)
+  wait_for(function() return notes[#notes] and notes[#notes]:find("not supported") end)
+  print(place() .. " | " .. notes[#notes])
+'
+_case "one that has not started after five minutes is not waited for" "$no_server" '
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  serve("slow", never, function() end)
+  follow()
+  vim.wait(250)
+  vim.api.nvim_exec_autocmds("InsertEnter", {})
+  later(300000)
+  follow()
+  print(table.concat(notes, ","))
+'
+_case "one that dies with the question" "start.txt:1 | $no_server" '
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  local server = ready("mortal", never)
+  follow()
+  wait_for(function() return server.asked == 1 end)
+  server.die(1)
+  wait_for(function() return notes[#notes] and notes[#notes]:find("not supported") end)
+  print(place() .. " | " .. notes[#notes])
+'
+_case "a server that knows no definitions is not waited for" "start.txt:1 |  | $no_server | true" '
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  ready("other", nil)
+  local begun = clock()
+  follow()
+  local quick = clock() - begun < 2e8
+  print(place() .. " | " .. table.concat(shown, ",") .. " | " .. table.concat(notes, ",") .. " | " .. tostring(quick))
+'
+_case "it says nothing about another one that is still busy" "there.txt:3 | " '
+  local known
+  ready("quiet", function(answer) answer(nil) end)
+  local server = ready("busy", function(answer) answer(known and at("there.txt", 3) or nil) end)
+  server.progress("begin")
+  follow()
+  vim.wait(250)
+  known = true
+  later(600)
+  wait_for(moved)
+  report_notes()
+'
+_case "without any server, the message comes at once" "$no_server" '
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  follow()
+  print(table.concat(notes, ","))
+'
+
+# --- Servers that Neovim turns on -------------------------------------------
+
+if [[ "$(NVIM_LOG_FILE=/dev/null nvim --headless -u NONE -i NONE -c 'lua io.stdout:write(vim.fn.has("nvim-0.12"))' -c 'qa!' 2>/dev/null)" == 1 ]]; then
+  _case "a file that has just been opened has no server yet" "there.txt:1 | " '
+    vim.lsp.config("late", { cmd = { "true" }, filetypes = { "made" }, root_dir = function() end })
+    vim.lsp.enable("late")
+    vim.cmd("bwipeout!")
+    local real = vim.lsp.get_configs({ enabled = true })
+    assert(#real == 1)
+    vim.lsp.enable("late", false)
+    vim.lsp.get_configs = function() return real end
+    edit("start.txt")
+    vim.bo.filetype = "made"
+    follow()
+    vim.wait(250)
+    serve("late", at_once, function(answer) answer(at("there.txt", 1)) end, 0)
+    wait_for(moved)
+    print(place() .. " | " .. table.concat(notes, ","))
+  '
+  # $1: description, $2: the config, $3: Lua before the key
+  _not_waited() {
+    _case "$1" "$no_server" "
+      local config = $2
+      vim.lsp.get_configs = function(filter)
+        return (not filter.filetype or vim.tbl_contains(config.filetypes, filter.filetype)) and { config } or {}
+      end
+      vim.cmd('bwipeout!')
+      edit('start.txt')
+      vim.bo.filetype = 'made'
+      vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'word' })
+      $3
+      follow()
+      print(table.concat(notes, ','))
+    "
+  }
+  _not_waited "one whose program is missing does not come" "{ name = 'gone', cmd = { '/nonexistent/server' }, filetypes = { 'made' }, root_dir = print }"
+  _not_waited "nor does one for another type of file" "{ name = 'else', cmd = { 'true' }, filetypes = { 'else' }, root_dir = print }"
+  _not_waited "nor one that has not come within two seconds" "{ name = 'shy', cmd = { 'true' }, filetypes = { 'made' }, root_dir = print }" "later(2100)"
+  _case "one that has come already is not expected again" "No locations found |  | 1" '
+    local config = { name = "here", cmd = { "true" }, filetypes = { "made" }, root_dir = print }
+    vim.lsp.get_configs = function() return { config } end
+    local server = ready("here", function(answer) answer(nil) end)
+    edit("fresh.txt")
+    vim.bo.filetype = "made"
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+    vim.lsp.buf_attach_client(0, server.id)
+    follow()
+    wait_for(noted)
+    print(table.concat(notes, ",") .. " | " .. table.concat(shown, ",") .. " | " .. server.asked)
+  '
+  _not_waited "nor one that starts together with the file, or not at all" \
+    "{ name = 'now', cmd = { 'true' }, filetypes = { 'made' }, root_markers = { 'none' } }"
+  _not_waited "nor one for a buffer that is no file" "{ name = 'late', cmd = { 'true' }, filetypes = { 'made' }, root_dir = print }" \
+    "vim.bo.buftype = 'nofile'"
+fi
+_case "a server without definitions that comes first does not end the wait" "there.txt:1 | " '
+  configure({ server_programs = { made = "true" } })
+  vim.cmd("bwipeout!")
+  edit("start.txt")
+  vim.bo.filetype = "made"
+  vim.api.nvim_win_set_cursor(0, { 2, 7 })
+  serve("early", at_once, nil, 0)
+  vim.wait(50)
+  follow()
+  serve("lint", at_once, nil, 0)
+  vim.wait(450)
+  later(1500)
+  vim.wait(450)
+  serve("own", at_once, function(answer) answer(at("there.txt", 1)) end, 0)
+  wait_for(function() return place() == "there.txt:1" end)
+  report_notes()
+'
+_case "the one that was expected does" "$no_server" '
+  configure({ server_programs = { made = "true" } })
+  vim.cmd("bwipeout!")
+  edit("start.txt")
+  vim.bo.filetype = "made"
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  serve("true", at_once, nil, 0)
+  vim.wait(50)
+  follow()
+  print(table.concat(notes, ","))
+'
+_case "also when it has another name than its program" "$no_server" '
+  configure({ server_programs = { made = "true" } })
+  vim.cmd("bwipeout!")
+  edit("start.txt")
+  vim.bo.filetype = "made"
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  local server = serve("other name", at_once, nil, 0)
+  vim.wait(50)
+  vim.lsp.get_client_by_id(server.id).config.cmd = { "/usr/bin/true", "--stdio" }
+  follow()
+  print(table.concat(notes, ","))
+'
+_case "files that were open before this was loaded count as new" "0" '
+  configure({ server_programs = { made = "true" } })
+  vim.cmd("noautocmd edit " .. fixture_paths.tmp .. "/early.txt")
+  vim.cmd("noautocmd set filetype=made")
+  require("nvim_workspace.core.lsp").watch()
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { "word" })
+  later(5000)
+  follow()
+  print(#notes)
+'
+# $1: the program, $2: how long after the file the key comes, $3: the result, $4: description
+_other_start() {
+  _case "$4" "$3" "
+    configure({ server_programs = { made = '$1' } })
+    vim.cmd('bwipeout!')
+    edit('start.txt')
+    vim.bo.filetype = 'made'
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'word' })
+    later($2)
+    follow()
+    if #notes == 0 then
+      vim.wait(250)
+      serve('own', at_once, function(answer) answer(at('there.txt', 1)) end, 0)
+      wait_for(moved)
+    end
+    print(place() .. ' | ' .. table.concat(notes, ','))
+  "
+}
+_other_start true 5000 "there.txt:1 | " "a server that something else starts can take longer"
+_other_start /nonexistent/server 0 "start.txt:1 | $no_server" "but not when its program is missing"
+_other_start true 10100 "start.txt:1 | $no_server" "nor for ever"
+
+# --- Where a jump ends ------------------------------------------------------
+
+_case "the file is in the list of buffers" "there.txt:2 true" '
+  ready("one", function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  wait_for(moved)
+  print(place(), vim.bo.buflisted)
+'
+_case "two servers with the same definition are one jump" "there.txt:2 | 0" '
+  ready("one", function(answer) answer(at("there.txt", 2)) end)
+  ready("two", function(answer) answer({ at("there.txt", 2) }) end)
+  follow()
+  wait_for(moved)
+  print(place() .. " | " .. #vim.fn.getqflist())
+'
+_case "several definitions go to the list of the config, with one question" "start.txt:1 | there-too.txt:3 there.txt:2 textDocument/definition | 1" '
+  local list
+  configure({ on_list = function(found) list = found end })
+  local server = ready("many", function(answer) answer({ at("there.txt", 2), at("there-too.txt", 3) }) end)
+  follow()
+  wait_for(function() return list end)
+  local text = {}
+  for _, item in ipairs(list.items) do
+    text[#text + 1] = vim.fs.basename(item.filename) .. ":" .. item.lnum
+  end
+  table.sort(text)
+  print(place() .. " | " .. table.concat(text, " ") .. " " .. list.context.method .. " | " .. server.asked)
+'
+_case "also when they are in one file" "start.txt:1 | 2" '
+  local list
+  configure({ on_list = function(found) list = found end })
+  ready("many", function(answer) answer({ at("there.txt", 2), at("there.txt", 3) }) end)
+  follow()
+  wait_for(function() return list end)
+  print(place() .. " | " .. #list.items)
+'
+_case "a closed fold at the definition opens" "there.txt:2 -1" '
+  ready("one", function(answer) answer(at("there.txt", 2)) end)
+  local here = vim.api.nvim_get_current_buf()
+  edit("there.txt")
+  vim.wo.foldmethod = "manual"
+  vim.cmd("1,3fold")
+  vim.cmd.buffer(here)
+  vim.wo.foldmethod = "manual"
+  vim.api.nvim_create_autocmd("BufEnter", { callback = function()
+    if vim.fn.foldclosed(2) == -1 and place():find("^there") then vim.cmd("1,3fold") end
+  end })
+  follow()
+  wait_for(moved)
+  print(place(), vim.fn.foldclosed(2))
+'
+# $1: description, $2: the option, $3: the result
+_windows() {
+  _case "$1" "$3" "
+    configure({ reuse_win = $2 })
+    ready('one', function(answer) answer(at('there.txt', 2)) end)
+    local here = vim.api.nvim_get_current_win()
+    vim.cmd.new()
+    edit('there.txt')
+    local other = vim.api.nvim_get_current_win()
+    vim.api.nvim_set_current_win(here)
+    follow()
+    wait_for(moved)
+    print(place(), vim.api.nvim_get_current_win() == other)
+  "
+}
+_windows "the window that shows the file already" true "there.txt:2 true"
+_windows "this window, unless the config says so" false "there.txt:2 false"
+_case "a definition in this file stays in this window" "start.txt:3 true" '
+  configure({ reuse_win = true })
+  ready("one", function(answer) answer(at("start.txt", 3)) end)
+  vim.cmd.split()
+  local here = vim.api.nvim_get_current_win()
+  follow()
+  wait_for(moved)
+  print(place(), vim.api.nvim_get_current_win() == here)
+'
+_case "a line that the text here does not have yet" "there.txt:3" '
+  ready("one", function(answer) answer(at("there.txt", 99)) end)
+  follow()
+  wait_for(moved)
+  print(place())
+'
+_case "back leads to where the key was pressed" "start.txt:1 start.txt:1" '
+  ready("one", function(answer) answer(at("there.txt", 2)) end)
+  follow()
+  wait_for(moved)
+  vim.cmd("normal! \15")
+  local jump = place()
+  edit("there.txt")
+  vim.cmd.pop()
+  print(jump, place())
+'
+
+# --- A file name ------------------------------------------------------------
+
+# $1: description, $2: the result, $3: Lua before the key
+_name() {
+  _case "a file name: $1" "$2" "
+    configure({ reuse_win = true })
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'there.txt' })
+    local here = vim.api.nvim_get_current_win()
+    $3
+    follow()
+    local jumped = place() .. (vim.api.nvim_get_current_win() == here and ' here' or ' elsewhere')
+    pcall(vim.cmd.pop)
+    print(jumped .. ', back ' .. place() .. ', ' .. #vim.api.nvim_list_wins())
+  "
+}
+_name "opens in this window, and Ctrl-T leads back" "there.txt:1 here, back start.txt:1, 1" ""
+_name "a window that shows the file is used" "there.txt:1 elsewhere, back there.txt:1, 2" \
+  "vim.cmd.new() edit('there.txt') vim.api.nvim_set_current_win(here)"
+_name "the list of a plugin keeps its window" "there.txt:1 elsewhere, back there.txt:1, 2" \
+  "vim.cmd.new() vim.bo.buftype = 'nofile' here = vim.api.nvim_get_current_win() vim.api.nvim_buf_set_lines(0, 0, -1, false, { fixture_paths.tmp .. '/there.txt' })"
+_name "a page of the help leads to the next one" "there.txt:1 here, back start.txt:1, 1" "vim.bo.buftype = 'help'"
+_name "also when it is the only one" "there.txt:1 elsewhere, back there.txt:1, 2" \
+  "vim.bo.buftype = 'nofile' vim.api.nvim_buf_set_lines(0, 0, -1, false, { fixture_paths.tmp .. '/there.txt' })"
+_name "not a floating one, nor the preview" "there.txt:1 elsewhere, back there.txt:1, 4" \
+  "vim.cmd('pedit ' .. fixture_paths.tmp .. '/there-too.txt')
+   vim.api.nvim_open_win(vim.api.nvim_create_buf(true, false), false, { relative = 'editor', row = 1, col = 1, width = 9, height = 2 })
+   vim.bo.buftype = 'nofile' vim.api.nvim_buf_set_lines(0, 0, -1, false, { fixture_paths.tmp .. '/there.txt' })
+   vim.api.nvim_create_autocmd('BufEnter', { pattern = '*/there.txt', callback = function()
+     assert(vim.fn.win_gettype() == '') end })"
+_case "a file name: goes to the window before the list, where there are several" "there.txt:1 true" '
+  vim.cmd.new()
+  vim.cmd.new()
+  vim.cmd.wincmd("b")
+  vim.cmd.wincmd("k")
+  local last = vim.api.nvim_get_current_win()
+  vim.cmd("botright new")
+  vim.bo.buftype = "nofile"
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { fixture_paths.tmp .. "/there.txt" })
+  follow()
+  print(place(), vim.api.nvim_get_current_win() == last)
+'
+ln -s there.txt "$tmp/link.txt"
+_name "a link leads to the window of its file" "there.txt:1 elsewhere, back there.txt:1, 2" \
+  "vim.cmd.new() edit('there.txt') vim.api.nvim_set_current_win(here) vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'link.txt' })"
+_name "a window in this tab comes before another tab" "there.txt:1 elsewhere, back there.txt:1, 3 1" \
+  "vim.cmd.tabnew() edit('there.txt') vim.cmd.tabmove('0') vim.api.nvim_set_current_win(here) vim.cmd.new() edit('there.txt') vim.api.nvim_set_current_win(here)
+   local tab = vim.api.nvim_get_current_tabpage() local real = print print = function(text) real(text .. (vim.api.nvim_get_current_tabpage() == tab and ' 1' or ' 2')) end"
+_case "a file that does not open leaves no window and no way back" "1 windows, 0 tags, refused" '
+  configure({ reuse_win = true })
+  vim.bo.buftype = "nofile"
+  vim.api.nvim_buf_set_lines(0, 0, -1, false, { fixture_paths.tmp .. "/there.txt" })
+  vim.api.nvim_create_autocmd("BufReadPre", { callback = function() error("refused") end })
+  vim.cmd("autocmd BufReadCmd *there.txt throw \"refused\"")
+  local edit_command = vim.cmd
+  vim.cmd = setmetatable({}, { __index = edit_command, __call = function(_, command)
+    if type(command) == "table" and command.cmd == "edit" then error("refused") end
+    return edit_command(command)
+  end })
+  local ok, err = pcall(follow)
+  vim.cmd = edit_command
+  print(#vim.api.nvim_list_wins() .. " windows, " .. vim.fn.gettagstack().length .. " tags, " .. (ok and "opened" or err:match("refused")))
+'
+_name "and a window that is bound to its file" "there.txt:1 elsewhere, back there.txt:1, 2" "vim.wo.winfixbuf = true"
+_case "a file name in the command-line window stays there" "2 windows, start.txt" '
+  vim.fn.histadd("cmd", fixture_paths.tmp .. "/there.txt")
+  local seen
+  vim.api.nvim_create_autocmd("CmdwinEnter", { callback = function()
+    vim.api.nvim_win_set_cursor(0, { vim.api.nvim_buf_line_count(0) - 1, 0 })
+    follow()
+    seen = #vim.api.nvim_list_wins()
+  end })
+  vim.api.nvim_feedkeys("q:" .. vim.keycode("<C-c><C-c>"), "xt", false)
+  print(seen .. " windows, " .. vim.fs.basename(vim.api.nvim_buf_get_name(0)))
+'
+
+# --- Without a server, the first place in this file -------------------------
+
+# $1: description, $2: highlighting before, $3: the line of the cursor, $4: where it ends
+_in_file() {
+  _case "$1" "$4 | before before $2 0" "
+    vim.o.hlsearch = true
+    vim.fn.histadd('search', 'before')
+    vim.fn.setreg('/', 'before')
+    vim.v.searchforward = 0
+    vim.v.hlsearch = $2
+    vim.api.nvim_win_set_cursor(0, { $3, 6 })
+    if $3 == 1 then vim.api.nvim_win_set_cursor(0, { 1, 0 }) end
+    follow()
+    print(place() .. ' | ' .. vim.fn.getreg('/') .. ' ' .. vim.fn.histget('search', -1) .. ' ' .. vim.v.hlsearch
+      .. ' ' .. vim.v.searchforward)
+  "
+}
+_in_file "the search stays as it was" 0 2 "start.txt:1"
+_in_file "also when it was highlighted" 1 2 "start.txt:1"
+_in_file "and when the word has no other place" 1 1 "start.txt:1"
+_case "a line of the quickfix window opens as with Enter" "there.txt:2" '
+  vim.fn.setqflist({ { filename = fixture_paths.tmp .. "/there.txt", lnum = 2 } })
+  vim.cmd.copen()
+  follow()
+  print(place())
+'
+_case "a closed fold at the first place opens" "start.txt:1 -1" '
+  vim.api.nvim_win_set_cursor(0, { 3, 0 })
+  vim.api.nvim_buf_set_lines(0, 2, 3, false, { "word" })
+  vim.wo.foldmethod = "manual"
+  vim.cmd("1,2fold")
+  follow()
+  print(place(), vim.fn.foldclosed(1))
+'
+# $1: description, $2: how the user has searched, $3: where `n` leads from the first line
+_next() {
+  _case "the next \`n\` goes on as before: $1" "$3" "
+    vim.o.ignorecase, vim.o.smartcase = true, true
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'Foo', 'other', 'foo', 'Foo word', 'word' })
+    vim.cmd('silent! normal! ' .. vim.keycode('$2'))
+    vim.api.nvim_win_set_cursor(0, { 5, 0 })
+    follow()
+    vim.api.nvim_win_set_cursor(0, { 1, 0 })
+    vim.cmd('silent! normal! n')
+    print(vim.fn.line('.') .. ':' .. vim.fn.col('.'))
+  "
+}
+_next "to the end of a match" "/foo/e<CR>" "1:3"
+_next "with the letters as \`*\` took them" "*" "3:1"
+_next "backwards" "?foo<CR>" "4:1"

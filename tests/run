@@ -15,3 +15,4 @@ tests/neo-tree-integration-test
 tests/lazygit-test
 tests/shell-test
 tests/navigation-test
+tests/waiting-test
