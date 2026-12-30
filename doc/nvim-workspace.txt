@@ -102,13 +102,22 @@ shell.home_files ~
 
 shell.home_globs ~
   List of HOME-relative globs, default `{}`. Additional files that belong to
-  the bounded HOME shell workspace.
+  the bounded HOME shell workspace. Compiled programs among them are left out.
 
 shell.home_dirs ~
   List of tables, default `{}`. An entry's `prefix` marks HOME-relative paths
   under that directory as HOME shell paths; `direct = true` limits it to
   direct children. An optional `glob` is added to the bashls globPattern, and
   its directory is added to the fallback search paths.
+
+shell.home_libraries ~
+  List of HOME-relative paths, or `function({done})` that calls {done} with one,
+  now or later. Default `{}`.
+  Libraries that HOME shell files load. Navigation searches them when the paths
+  above have no definition, and calls the function only then. A library that the
+  buffer names comes before bashls, any other one after it. A library does not
+  belong to the HOME shell workspace: opened itself, it keeps its own root.
+  bashls does not get them.
 
 shell.overlay ~
   Table, default `{ enabled = false, root_prefix = nil, home_dir = "home" }`.
@@ -362,8 +371,11 @@ glob_for({root}) ~
   shell glob.
 
 search_paths_for({path}) ~
-  Return `{paths}, {globs}, {root}` for fallback shell-symbol navigation using
-  the same bounded workspace policy as bashls.
+  Return `{paths}, {globs}, {root}, {wider}` for fallback shell-symbol
+  navigation using the same bounded workspace policy as bashls. {wider} is
+  `function({done})`, which calls {done} with `{paths}, {globs}` or nil: the
+  libraries, and the rest of HOME for a file that is only a part of it, without
+  programs and tests. Search those only when nothing else has a definition.
 
 is_home_shell_path({path}) ~
   Return true when {path} belongs to the configured HOME-shaped shell
@@ -383,6 +395,7 @@ Shell setup options:
         { prefix = ".config/shell/", glob = ".config/shell/**/*@(.sh|.bash)" },
         { prefix = ".local/bin/", direct = true },
       },
+      home_libraries = { ".local/lib/shell/loader.sh" },
       overlay = { enabled = true, root_prefix = ".workspace-" },
     },
   })

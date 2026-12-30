@@ -44,6 +44,13 @@ case "${NAV_RG_MODE:-single}" in
     printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":2,"submatches":[{"start":0}]}}\n' "$NAV_RG_PATH"
     printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":9,"submatches":[{"start":3}]}}\n' "$NAV_RG_OTHER"
     ;;
+  twice)
+    printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":4,"submatches":[{"start":0}]}}\n' "$NAV_RG_PATH" "$NAV_RG_PATH"
+    ;;
+  same-file)
+    printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":4,"submatches":[{"start":0}]}}\n' "$NAV_RG_PATH"
+    printf '{"type":"match","data":{"path":{"text":"%s"},"line_number":6,"submatches":[{"start":0}]}}\n' "$NAV_RG_PATH"
+    ;;
 esac
 EOF
 chmod +x "$bin/rg"
@@ -156,6 +163,349 @@ result=$(PATH="$bin:$PATH" _nvim_lua "
 expected="$(printf '%s\n7\n5\n%s\n9\n4\nnil\nmultiple' "$project/src/current.sh" "$project/lib/target.sh")"
 _assert_eq "navigation: shell_location resolves current, non-test, and ambiguous matches" \
   "$expected" "$result"
+
+result=$(PATH="$bin:$PATH" _nvim_lua "
+  package.loaded['test_shell_policy'] = {
+    search_paths_for = function()
+      return { fixture_paths.project .. '/lib', fixture_paths.project }, nil, fixture_paths.home
+    end,
+  }
+  require('nvim_workspace').setup({
+    navigation = { shell_module = 'test_shell_policy' },
+  })
+  local navigation = require('nvim_workspace.navigation')
+  vim.cmd('edit ' .. vim.fn.fnameescape(fixture_paths.project .. '/src/current.sh'))
+  vim.env.NAV_RG_PATH = fixture_paths.project .. '/lib/target.sh'
+  vim.env.NAV_RG_ARGS = fixture_paths.tmp .. '/rg-args-twice'
+  vim.env.NAV_RG_MODE = 'twice'
+  local once = navigation.shell_location('target_fn')
+  print(once and once.path, once and once.line)
+  vim.env.NAV_RG_MODE = 'same-file'
+  print(navigation.shell_location('target_fn'))
+")
+expected="$(printf '%s 4\nnil multiple' "$project/lib/target.sh")"
+_assert_eq "navigation: a definition below two search paths counts once, two in one file do not" \
+  "$expected" "$result"
+
+# HOME as a tree of files, with a stand-in for rg that searches it.
+tree="$tmp/tree"
+extra="$tree/.workspace-extra/home"
+find_bin="$tmp/find-bin"
+_set_fixture_paths tree="$tree" extra="$extra"
+mkdir -p "$tree"/.config/shell "$tree"/.local/lib/shell/hooks "$extra"/.local/bin \
+  "$extra"/.config/shell "$tree/.workspace-extra/.git" "$tree/project/.git" "$find_bin"
+cat >"$find_bin/rg" <<'EOF'
+#!/usr/bin/env python3
+import fnmatch, json, os, re, sys
+
+args, paths, globs, pattern = sys.argv[1:], [], [], None
+while args:
+    arg = args.pop(0)
+    if arg == "--regexp":
+        pattern = args.pop(0).replace("[[:space:]]", r"\s")
+    elif arg == "--glob":
+        globs.append(args.pop(0))
+    elif not arg.startswith("--"):
+        paths.append(arg)
+wanted = [glob for glob in globs if not glob.startswith("!")]
+unwanted = [glob[1:] for glob in globs if glob.startswith("!")]
+for path in paths:
+    files = [path]
+    if os.path.isdir(path):
+        files = [os.path.join(top, name) for top, _, names in os.walk(path) for name in names]
+    for file in sorted(files):
+        name = os.path.basename(file)
+        # rg reads a file that is named itself, whatever the globs say.
+        folders = os.path.relpath(file, path).split(os.sep)[:-1]
+        if any(folder + "/" in unwanted for folder in folders):
+            continue
+        if file != path and any(fnmatch.fnmatch(name, glob) for glob in unwanted):
+            continue
+        if file != path and wanted and not any(fnmatch.fnmatch(name, glob) for glob in wanted):
+            continue
+        for number, line in enumerate(open(file, encoding="utf-8"), 1):
+            if re.match(pattern, line):
+                data = {"path": {"text": file}, "lines": {"text": line}, "line_number": number}
+                data["submatches"] = [{"start": 0}]
+                print(json.dumps({"type": "match", "data": data}))
+EOF
+chmod +x "$find_bin/rg"
+cat >"$tree/.config/shell/one.sh" <<'EOF'
+in_config() {
+  :
+}
+in_both() {
+  :
+}
+if true; then
+  guarded() { :; }
+  only_guarded() { :; }
+fi
+EOF
+cat >"$tree/.config/shell/two.sh" <<'EOF'
+if true; then
+  guarded() { :; }
+  only_guarded() { :; }
+fi
+EOF
+cat >"$tree/.config/shell/README.md" <<'EOF'
+in_text() { :; }
+in_config() { :; }
+EOF
+cat >"$tree/.local/lib/shell/library.sh" <<'EOF'
+in_library() {
+  :
+}
+in_both() {
+  :
+}
+guarded() {
+  :
+}
+in_tool() {
+  :
+}
+known_to_server() {
+  :
+}
+copied() {
+  :
+}
+EOF
+mkdir "$tree/.local/lib/shell/copy"
+printf 'copied() {\n  :\n}\n' >"$tree/.local/lib/shell/copy/library.sh"
+cat >"$tree/.config/shell/loads-one.sh" <<'EOF'
+. "$HOME/.local/lib/shell/library.sh"
+EOF
+cat >"$tree/.config/shell/loads-copy.sh" <<'EOF'
+. "$folder/copy/library.sh"
+EOF
+cat >"$tree/.config/shell/loads-either.sh" <<'EOF'
+. "$folder/library.sh"
+. other-library.sh
+EOF
+printf '. x\n' >"$tree/.local/lib/shell/hooks/hook.sh"
+printf '#!/bin/sh\nin_tool() {\n  :\n}\n' >"$extra/.local/bin/tool"
+printf 'in_extra() {\n  :\n}\n' >"$extra/.config/shell/extra.sh"
+printf 'nothing\n' >"$tree/project/run.sh"
+printf 'nothing\n' >"$tree/.bashrc"
+mkdir "$tree/.config/shell/tests" "$tree/programs"
+printf 'everyday() {\n  :\n}\n' | tee "$tree/.config/shell/tests/fake.sh" >"$tree/programs/program"
+
+# Follows WORD in FILE for each pair, with SERVER as what the language server says.
+_follow_in_tree() {
+  local pairs="$1" server="${2:-false}"
+  PATH="$find_bin:$PATH" _nvim_lua "
+    vim.env.HOME = fixture_paths.tree
+    local calls = 0
+    require('nvim_workspace').setup({
+      workspace = {
+        home_workspace_detector = function(cwd)
+          return vim.startswith(cwd .. '/', fixture_paths.tree .. '/') and fixture_paths.tree or nil
+        end,
+      },
+      shell = {
+        home_dirs = {
+          { prefix = '.config/shell/', glob = '.config/shell/**/*.sh' },
+          { prefix = '.local/bin/', direct = true },
+        },
+        home_globs = { 'programs/*' },
+        home_libraries = function(done)
+          calls = calls + 1
+          vim.defer_fn(function()
+            local libraries = { '.local/lib/shell/library.sh', '.local/lib/shell/copy/library.sh' }
+            done(libraries)
+            -- Only the first answer counts.
+            done(libraries)
+          end, 20)
+        end,
+        overlay = { enabled = true, root_prefix = '.workspace-' },
+      },
+    })
+    local server = $server
+    if server ~= false then
+      vim.lsp.get_clients = function()
+        return { { id = 1, offset_encoding = 'utf-8', supports_method = function() return true end } }
+      end
+      vim.lsp.get_client_by_id = function() return { offset_encoding = 'utf-8' } end
+      vim.lsp.buf_request_all = function(_, _, _, done)
+        done({ { result = server and {
+          uri = vim.uri_from_fname(fixture_paths.tree .. server),
+          range = { start = { line = 0, character = 0 }, ['end'] = { line = 0, character = 0 } },
+        } or {} } })
+      end
+    end
+    local message
+    vim.notify = function(text) message = message or text end
+    vim.o.hidden = true
+    for _, pair in ipairs({ $pairs }) do
+      message = nil
+      vim.cmd('edit! ' .. vim.fn.fnameescape(fixture_paths.tree .. '/' .. pair[1]))
+      vim.bo.filetype = 'sh'
+      vim.api.nvim_buf_set_lines(0, -1, -1, false, { pair[2] })
+      vim.cmd('normal! G')
+      vim.api.nvim_win_set_cursor(0, { vim.fn.line('$'), pair[3] or 0 })
+      local start = vim.api.nvim_buf_get_name(0)
+      if vim.env.AFTER_KEY then
+        local ask = vim.lsp.buf_request_all
+        vim.lsp.buf_request_all = function(a, b, c, done)
+          vim.defer_fn(function() ask(a, b, c, done) end, 100)
+        end
+      end
+      require('nvim_workspace.navigation').follow()
+      if vim.env.AFTER_KEY then
+        loadstring(vim.env.AFTER_KEY)()
+        vim.wait(600)
+      end
+      vim.wait(2000, function()
+        return message ~= nil or vim.api.nvim_buf_get_name(0) ~= start or vim.fn.line('.') < vim.fn.line('$')
+      end)
+      local name = vim.api.nvim_buf_get_name(0):sub(#fixture_paths.tree + 2)
+      print(pair[2] .. ': ' .. (message or name .. ':' .. vim.fn.line('.')))
+    end
+    if vim.env.COUNT_CALLS then print('libraries listed ' .. calls .. ' times') end
+    vim.lsp.get_clients = function() return {} end
+  "
+}
+
+result=$(_follow_in_tree "
+  { '.bashrc', 'in_library' },
+  { '.bashrc', 'in_config' },
+  { '.bashrc', 'in_both' },
+  { '.bashrc', 'guarded' },
+  { '.bashrc', 'only_guarded' },
+  { '.config/shell/two.sh', 'guarded' },
+  { '.workspace-extra/home/.local/bin/tool', 'in_tool' },
+  { '.workspace-extra/home/.local/bin/tool', 'in_extra' },
+  { '.workspace-extra/home/.local/bin/tool', 'in_config' },
+  { '.workspace-extra/home/.local/bin/tool', 'in_library' },
+  { '.local/lib/shell/hooks/hook.sh', 'in_config' },
+  { '.local/lib/shell/hooks/hook.sh', 'in_library' },
+")
+expected="$(
+  cat <<'EOF'
+in_library: .local/lib/shell/library.sh:1
+in_config: .config/shell/one.sh:1
+in_both: .config/shell/one.sh:4
+guarded: .local/lib/shell/library.sh:7
+only_guarded: multiple shell definitions found for only_guarded
+guarded: .config/shell/two.sh:2
+in_tool: .workspace-extra/home/.local/bin/tool:2
+in_extra: .workspace-extra/home/.config/shell/extra.sh:1
+in_config: .config/shell/one.sh:1
+in_library: .local/lib/shell/library.sh:1
+in_config: .config/shell/one.sh:1
+in_library: .local/lib/shell/library.sh:1
+EOF
+)"
+_assert_eq "navigation: libraries and the rest of HOME fill in, and never replace" \
+  "$expected" "$result"
+
+result=$(_follow_in_tree "
+  { '.config/shell/loads-one.sh', 'copied' },
+  { '.config/shell/loads-copy.sh', 'copied' },
+  { '.config/shell/loads-either.sh', 'copied' },
+")
+expected="$(
+  cat <<'EOF'
+copied: .local/lib/shell/library.sh:16
+copied: .local/lib/shell/copy/library.sh:1
+copied: multiple shell definitions found for copied
+EOF
+)"
+_assert_eq "navigation: of several copies, the one that the file names" "$expected" "$result"
+
+missing='method "textDocument/definition" is not supported by any server activated for this buffer'
+result=$(_follow_in_tree "
+  { '.bashrc', 'in_text' },
+  { 'project/run.sh', 'in_library' },
+  { 'project/run.sh', 'in_config' },
+  { '.workspace-extra/home/.local/bin/tool', 'everyday' },
+  { '.local/lib/shell/hooks/hook.sh', 'everyday' },
+")
+_assert_eq "navigation: no example in a text, no library for another project, no program or test for a library" \
+  "$(for word in in_text in_library in_config everyday everyday; do echo "$word: $missing"; done)" "$result"
+
+# rg says 2 when it could not read a folder.
+cp "$find_bin/rg" "$tmp/rg-ok"
+printf '#!/bin/sh\n"%s" "$@"\nexit 2\n' "$tmp/rg-ok" >"$find_bin/rg"
+result=$(_follow_in_tree "{ '.bashrc', 'in_config' }, { '.bashrc', 'in_library' }")
+_assert_eq "navigation: a folder that cannot be read costs only its own functions" \
+  $'in_config: .config/shell/one.sh:1\nin_library: .local/lib/shell/library.sh:1' "$result"
+cp "$tmp/rg-ok" "$find_bin/rg"
+
+result=$(COUNT_CALLS=1 _follow_in_tree "
+  { '.bashrc', 'known_to_server' },
+  { '.bashrc', 'in_config' },
+  { '.workspace-extra/home/.local/bin/tool', 'known_to_server' },
+" "'/.config/shell/two.sh'")
+_assert_eq "navigation: what the server knows comes before the libraries" \
+  "$(printf '%s\n' 'known_to_server: .config/shell/two.sh:1' 'in_config: .config/shell/one.sh:1' \
+    'known_to_server: .config/shell/two.sh:1' 'libraries listed 2 times')" "$result"
+
+result=$(_follow_in_tree "
+  { '.bashrc', 'known_to_server' },
+  { '.bashrc', 'nowhere' },
+" "nil")
+_assert_eq "navigation: a server that finds nothing leads to the libraries" \
+  "$(printf 'known_to_server: .local/lib/shell/library.sh:13\nnowhere: No locations found')" "$result"
+
+# shellcheck disable=SC2016 # code for the fixture
+printf '. "$HOME/.local/lib/shell/library.sh"\nin_both\n' >"$tree/.config/shell/loads-one.sh"
+cp "$extra/.local/bin/tool" "$extra/.local/bin/loader"
+# shellcheck disable=SC2016 # code for the fixture
+printf '. "$HOME/.local/lib/shell/library.sh"\n' >>"$extra/.local/bin/loader"
+result=$(_follow_in_tree "
+  { '.config/shell/loads-one.sh', 'known_to_server' },
+  { '.config/shell/loads-one.sh', 'in_both' },
+  { '.workspace-extra/home/.local/bin/loader', 'known_to_server' },
+  { '.workspace-extra/home/.local/bin/loader', 'in_tool' },
+" "'/.config/shell/two.sh'")
+expected="$(
+  cat <<'EOF'
+known_to_server: .local/lib/shell/library.sh:13
+in_both: .config/shell/one.sh:4
+known_to_server: .local/lib/shell/library.sh:13
+in_tool: .workspace-extra/home/.local/bin/loader:2
+EOF
+)"
+_assert_eq "navigation: a library that the file names does not wait for the server" \
+  "$expected" "$result"
+
+# The word as VALUE stands for a variable, and `# tool` for a word that is no file.
+printf 'state() {\n  :\n}\n' >"$extra/.config/shell/state"
+printf '# after state\n' >"$tree/.config/shell/words.sh"
+result=$(_follow_in_tree "
+  { '.config/shell/words.sh', 'echo \$in_both', 9 },
+  { '.config/shell/words.sh', 'echo \${in_both}', 9 },
+  { '.config/shell/words.sh', 'in_both=1', 2 },
+  { '.config/shell/words.sh', 'run --in_both=1', 8 },
+  { '.config/shell/words.sh', 'state', 0 },
+" "'/.config/shell/two.sh'")
+expected="$(
+  cat <<'EOF'
+echo $in_both: .config/shell/two.sh:1
+echo ${in_both}: .config/shell/two.sh:1
+in_both=1: .config/shell/two.sh:1
+run --in_both=1: .config/shell/one.sh:4
+state: .config/shell/two.sh:1
+EOF
+)"
+_assert_eq "navigation: the server is asked first for a variable, and for a word that names no file" \
+  "$expected" "$result"
+
+# The user can go on before the server answers.
+result=$(AFTER_KEY='vim.cmd("normal! gg")' _follow_in_tree "{ '.bashrc', 'in_library', 0 }" nil)
+_assert_eq "navigation: a late answer does not take a user away who has gone on" \
+  "in_library: .bashrc:1" "$result"
+result=$(AFTER_KEY='vim.fn.mode = function() return "i" end' _follow_in_tree "{ '.bashrc', 'in_library', 0 }" nil)
+_assert_eq "navigation: nor one who has begun to insert text" "in_library: .bashrc:2" "$result"
+
+# The same file under its name in HOME and in the overlay, with unsaved changes.
+ln -s "$extra/.config/shell/extra.sh" "$tree/.config/shell/linked.sh"
+result=$(_follow_in_tree "{ '.config/shell/linked.sh', 'one_more() { :; }', 0 }, { '.config/shell/linked.sh', 'in_extra', 0 }")
+_assert_eq "navigation: a function in a linked file with unsaved changes is reached" \
+  $'one_more() { :; }: .config/shell/linked.sh:4\nin_extra: .config/shell/linked.sh:1' "$result"
 
 result=$(PATH="$bin:$PATH" _nvim_lua "
   vim.env.NAV_RG_MODE = 'single'
