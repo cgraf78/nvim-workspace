@@ -486,6 +486,9 @@ here=${0%/*}<nl>. "${here}x/<>a.sh"
 tool --file=${0%/*}/<>a.sh
 . "${lib:-$HOME/lib}/<>a.sh"
 lib=${lib:-$HOME/<>lib}
+. "${lib-$HOME/<>a.sh}"
+. "/usr/${lib:-$HOME/<>a.sh}"
+. "$other${lib:-$HOME/<>a.sh}"
 . "a-$HOME/<>a.sh"
 EOF
 cat >"$tmp/shell-paths-expected" <<'EOF'
@@ -541,6 +544,9 @@ nil nil
 /own/a.sh nil
 nil nil
 /home/someone/lib nil
+/home/someone/a.sh nil
+nil nil
+nil nil
 nil nil
 EOF
 result=$(_nvim_lua "
@@ -603,6 +609,23 @@ load library.sh: $missing
 load shell/library.sh: $missing
 EOF
 )" "$result"
+
+result=$(_nvim_lua "
+  local has_directive = require('nvim_workspace.core.shell_path').has_directive
+  for _, above in ipairs({
+    { '# shellcheck source=a.sh' },
+    { '# shellcheck disable=SC1091 source=a.sh', '# Another comment.' },
+    { '# shellcheck source=a.sh', 'code' },
+    { '# shellcheck disable=SC1091' },
+    { '# The source=a.sh of this file.' },
+    {},
+  }) do
+    above[#above + 1] = '. a.sh'
+    print(has_directive(above, #above))
+  end
+")
+_assert_eq "navigation: a directive belongs to the next line of code" \
+  $'true\ntrue\nfalse\nfalse\nfalse\nfalse' "$result"
 
 # The server knows which file a directive names. A guess counts only when it finds none.
 # shellcheck disable=SC2016 # texts for the fixture

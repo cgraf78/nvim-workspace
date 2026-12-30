@@ -131,8 +131,9 @@ local function last_expansion(text)
   else
     expansion = text:match("%$[%a_][%w_]*$")
   end
-  -- In `${name:-$HOME/lib}`, what stands in front is no part of the path.
-  local front = expansion and text:sub(1, -#expansion - 1):gsub(":[-=+?]$", ":") or ""
+  local front = expansion and text:sub(1, -#expansion - 1) or ""
+  -- In `${name:-$HOME/lib}`, the path begins inside, and `${name:-` is no part of it.
+  front = front:match("^(.*)%${[%a_][%w_]*:?[-=+?]$") or front
   return not front:match("[%w._/+@~})-]$") and expansion or nil
 end
 
