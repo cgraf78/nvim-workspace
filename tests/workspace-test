@@ -38,6 +38,47 @@ result=$(_nvim_lua "
 ")
 _assert_eq "normalize: file path scopes to parent directory" "$tmp/project/src" "$result"
 
+# Names that Neovim's expand() and glob() take for patterns.
+odd="$tmp/odd"
+odd_names=('a{b,c}' 'a[b]c' 'a*' "it's" 'two words' 'Foo (x)86' 'Foo b=c&d<e>f')
+for name in "${odd_names[@]}"; do
+  mkdir -p "$odd/$name/lib"
+  touch "$odd/$name/lib/file.sh"
+done
+odd=$(_realpath "$odd")
+_set_fixture_paths odd="$odd"
+result=$(_nvim_lua "
+  local workspace = require('nvim_workspace.core.workspace')
+  vim.cmd.cd(vim.fn.fnameescape(fixture_paths.odd))
+  local names = vim.fn.readdir(fixture_paths.odd)
+  for _, name in ipairs(names) do
+    local dir = fixture_paths.odd .. '/' .. name .. '/lib'
+    vim.cmd.edit(vim.fn.fnameescape(dir .. '/file.sh'))
+    for _, call in ipairs({ 'absolute_path', 'normalize', 'canonical', 'repo_root' }) do
+      if workspace[call](dir) ~= (vim.uv or vim.loop).fs_realpath(dir) then
+        print(call .. ' of ' .. name .. ': ' .. workspace[call](dir))
+      end
+    end
+    if workspace.current_buffer_dir() ~= dir then
+      print('current_buffer_dir of ' .. name .. ': ' .. workspace.current_buffer_dir())
+    end
+  end
+  print(#names .. ' names')
+")
+_assert_eq "paths: the name of a folder is no pattern" "7 names" "$result"
+
+result=$(FOLDER=lib UNSET_FOLDER='' _nvim_lua "
+  local workspace = require('nvim_workspace.core.workspace')
+  vim.env.UNSET_FOLDER = nil
+  local home = vim.env.HOME
+  for _, path in ipairs({ '~', '~/x/', '\$HOME/x', '\${HOME}/x', '/a/\$FOLDER/b', '/a/\$UNSET_FOLDER/b' }) do
+    print((workspace.absolute_path(path):gsub('^' .. vim.pesc(home), 'HOME')))
+  end
+")
+# shellcheck disable=SC2016 # a name without a value stays
+_assert_eq "absolute_path: expands HOME and variables" \
+  "$(printf '%s\n' HOME HOME/x HOME/x HOME/x /a/lib/b '/a/$UNSET_FOLDER/b')" "$result"
+
 result=$(_nvim_lua "
   local workspace = require('nvim_workspace.core.workspace')
   local root = fixture_paths.tmp .. '/project'
@@ -167,12 +208,82 @@ result=$(_nvim_lua "
   end)
   print(input_opts.prompt)
   print(input_opts.default)
-  print(input_opts.completion)
   print(opened)
 ")
-expected="$(printf 'Custom root: \n~\ndir\n%s' "$tmp/project/src")"
+expected="$(printf 'Custom root: \n~\n%s' "$tmp/project/src")"
 _assert_eq "prompt_for_dir: normalizes scheduled directory input for scoped widgets" \
   "$expected" "$result"
+
+result=$(_nvim_lua "
+  local workspace = require('nvim_workspace.core.workspace')
+  vim.cmd.cd(vim.fn.fnameescape(fixture_paths.odd))
+  vim.cmd.edit(vim.fn.fnameescape(fixture_paths.odd .. '/a[b]c/lib/file.sh'))
+  for _, name in ipairs({ 'two*', 'a{*', 'a?c', 'a*', 'none*', [[two\\ words]], 'Foo (*', 'Foo b=c&d<e*' }) do
+    local opened
+    vim.ui.input = function(_, callback)
+      callback(fixture_paths.odd .. '/' .. name)
+    end
+    workspace.prompt_for_dir(nil, function(root)
+      opened = root
+    end)
+    vim.wait(1000, function()
+      return opened ~= nil
+    end)
+    print(vim.fs.basename(opened))
+  end
+  for typed, below in pairs({ ['%:h'] = '', ['%:h/new'] = '/new' }) do
+    vim.ui.input = function(_, callback)
+      callback(typed)
+    end
+    workspace.prompt_for_dir(nil, function(root)
+      print(root == fixture_paths.odd .. '/a[b]c/lib' .. below)
+    end)
+    vim.wait(100)
+  end
+")
+_assert_eq "prompt_for_dir: a wildcard stands for the only folder that it matches" \
+  "$(printf '%s\n' 'two words' 'a{b,c}' 'a?c' 'a*' 'none*' 'two words' 'Foo (x)86' 'Foo b=c&d<e>f' true true)" "$result"
+
+result=$(_nvim_lua "
+  local workspace = require('nvim_workspace.core.workspace')
+  vim.cmd.cd(vim.fn.fnameescape(fixture_paths.odd))
+  local completion
+  vim.ui.input = function(opts)
+    completion = opts.completion
+  end
+  workspace.prompt_for_dir(fixture_paths.odd, function() end)
+  -- Older versions know this kind of completion only for the prompt itself.
+  local function complete(typed)
+    local ok, found = pcall(vim.fn.getcompletion, typed, completion)
+    return ok and found or workspace.complete_dir(typed)
+  end
+  vim.env.HOME = fixture_paths.odd .. '/two words'
+  vim.fn.mkdir(vim.env.HOME .. '/in-home')
+  vim.fn.writefile({}, fixture_paths.odd .. '/a-file')
+  for _, typed in ipairs({ 'a', 'two', 'a{', 'a*c', 'Foo (', 'Foo (x)8', 'Foo b=c&d<', './two', 'two words/', 'none', '~', '~/in-h' }) do
+    print(typed .. ': ' .. table.concat(complete(typed), ' | ') .. '.')
+  end
+  local full = complete(fixture_paths.odd .. '/two')
+  print(#full == 1 and full[1] == fixture_paths.odd .. '/two words/')
+")
+expected="$(
+  cat <<'EOF'
+a: a*/ | a[b]c/ | a{b,c}/.
+two: two words/.
+a{: a{b,c}/.
+a*c: a[b]c/ | a{b,c}/.
+Foo (: Foo (x)86/.
+Foo (x)8: Foo (x)86/.
+Foo b=c&d<: Foo b=c&d<e>f/.
+./two: ./two words/.
+two words/: two words/in-home/ | two words/lib/.
+none: .
+~: ~/.
+~/in-h: ~/in-home/.
+true
+EOF
+)"
+_assert_eq "prompt_for_dir: completes the names of folders" "$expected" "$result"
 
 result=$(_nvim_lua '
   local workspace = require("nvim_workspace.core.workspace")

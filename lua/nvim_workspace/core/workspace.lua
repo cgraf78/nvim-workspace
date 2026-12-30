@@ -26,8 +26,21 @@ M.vcs_markers = vcs_markers
 
 -- Expand user/env syntax and produce an absolute path without resolving
 -- symlinks. Use canonical() when realpath comparison is needed instead.
+--
+-- Never with vim.fn.expand(): most paths come from the disk, and a name is no pattern.
 function M.absolute_path(path)
-  return strip_trailing_slash(vim.fn.fnamemodify(vim.fn.expand(path), ":p"))
+  local function value(name)
+    return vim.env[name]
+  end
+  path = path:gsub("%${([%a_][%w_]*)}", value):gsub("%$([%a_][%w_]*)", value)
+  return strip_trailing_slash(vim.fn.fnamemodify(path, ":p"))
+end
+
+-- `path` as a pattern for vim.fn.glob() that means only itself, to stand in front of the
+-- real pattern. Only what has a meaning there: a backslash gives others, such as
+-- parentheses, one that they do not have without it.
+function M.literal_pattern(path)
+  return (path:gsub("([%[%]{}`$'\"\\ %c*?])", "\\%1"))
 end
 
 local function path_contains(root, path)
@@ -146,13 +159,12 @@ function M.normalize(path)
     return home
   end
 
-  local expanded = vim.fn.expand(path)
-  local stat = uv.fs_stat(expanded)
+  local absolute = M.absolute_path(path)
+  local stat = uv.fs_stat(absolute)
   if stat and stat.type ~= "directory" then
-    expanded = vim.fs.dirname(expanded)
+    return vim.fs.dirname(absolute)
   end
-
-  return M.absolute_path(expanded)
+  return absolute
 end
 
 -- Resolve a normalized directory to its real filesystem location when possible.
@@ -169,7 +181,7 @@ end
 -- Missing files are handled as new buffers rooted at their existing parent.
 local function file_dir(name)
   local visible = home_visible_path(name)
-  local stat = uv.fs_stat(vim.fn.expand(visible))
+  local stat = uv.fs_stat(M.absolute_path(visible))
   if stat and stat.type == "directory" then
     return M.normalize(visible)
   end
@@ -283,6 +295,54 @@ function M.display(root)
   return normalized
 end
 
+-- `path` as a pattern in which only `*` and `?` keep their meaning.
+local function wildcard_pattern(path)
+  return (M.literal_pattern(path):gsub("\\([*?])", "%1"))
+end
+
+-- The folder that the user typed. It can begin with a name for a file, such as `%:h`, have
+-- a backslash before a space, and `*` and `?` for the rest of a name.
+local function typed_dir(input)
+  local buffer, rest = input:match("^([%%#]%d*[:phtre.~]*)(.*)$")
+  if buffer and (rest == "" or rest:sub(1, 1) == "/") and not uv.fs_stat(input) then
+    local name = vim.fn.expand(buffer)
+    input = name ~= "" and name .. rest or input
+  end
+  local dir = M.normalize(input)
+  if uv.fs_stat(dir) then
+    return dir
+  end
+  local unescaped = M.normalize((input:gsub("\\(.)", "%1")))
+  if uv.fs_stat(unescaped) then
+    return unescaped
+  end
+  if input:find("[*?]") then
+    local ok, matches = pcall(vim.fn.glob, wildcard_pattern(dir), true, true)
+    if ok and #matches == 1 then
+      return M.normalize(matches[1])
+    end
+  end
+  return dir
+end
+
+--- Complete the folder that is typed into prompt_for_dir(). Neovim's own completion of
+--- folders takes the names for patterns.
+function M.complete_dir(lead)
+  if lead == "~" then
+    return { "~/" }
+  end
+  local typed, name = lead:match("^(.*/)([^/]*)$")
+  typed, name = typed or "", name or lead
+  local parent = M.absolute_path(typed == "" and "." or typed)
+  local pattern = M.literal_pattern(parent == "/" and "" or parent) .. "/"
+  local found = {}
+  local ok, dirs = pcall(vim.fn.glob, pattern .. wildcard_pattern(name) .. "*/", false, true)
+  for _, dir in ipairs(ok and dirs or {}) do
+    found[#found + 1] = typed .. vim.fs.basename((dir:gsub("/+$", ""))) .. "/"
+  end
+  return found
+end
+
 -- Shared directory prompt for UI surfaces that let the user re-scope a tool.
 -- Keep the normalize/schedule behavior here so pickers, Neo-tree, and future
 -- root-aware widgets do not each rediscover the same input teardown details.
@@ -291,13 +351,13 @@ function M.prompt_for_dir(default_root, callback, opts)
   vim.ui.input({
     prompt = opts.prompt or "Directory: ",
     default = M.display(default_root or M.current_buffer_dir()),
-    completion = "dir",
+    completion = "customlist,v:lua.require'nvim_workspace.core.workspace'.complete_dir",
   }, function(input)
     if not input or input == "" then
       return
     end
     vim.schedule(function()
-      callback(M.normalize(input))
+      callback(typed_dir(input))
     end)
   end)
 end
