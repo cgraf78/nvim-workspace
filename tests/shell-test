@@ -146,6 +146,108 @@ expected="$(printf '%s\n{home/.bashrc,home/.bash_profile,home/.profile,home/.zsh
 _assert_eq "shell: optional overlays reuse HOME-shaped bounded search policy" \
   "$expected" "$result"
 
+# Libraries lie beside files that are no part of the HOME workspace.
+library_home="$tmp/library-home"
+library_overlay="$library_home/.workspace-extra"
+for library_root in "$library_home" "$library_overlay/home"; do
+  mkdir -p "$library_root/.local/lib/shell/tests"
+  : >"$library_root/.bashrc"
+  : >"$library_root/.local/lib/shell/loader.sh"
+  : >"$library_root/.local/lib/shell/notes.txt"
+  : >"$library_root/.local/lib/shell/tests/fake.sh"
+done
+mkdir -p "$library_overlay/.git"
+library_real=$(_realpath "$library_home")
+_set_fixture_paths library_home="$library_home"
+_library_paths() {
+  _nvim_lua "
+    vim.env.HOME = fixture_paths.library_home
+    package.loaded['nvim_workspace.core.workspace'] = nil
+    local home = fixture_paths.library_home
+    require('nvim_workspace').setup({
+      workspace = { home_workspace_detector = function() return $1 end },
+      shell = {
+        home_libraries = $2,
+        overlay = { enabled = true, root_prefix = '.workspace-' },
+      },
+    })
+    local shell = require('nvim_workspace.shell')
+    for _, file in ipairs({
+      home .. '/.bashrc',
+      home .. '/.local/lib/shell/loader.sh',
+      home .. '/.workspace-extra/home/.bashrc',
+      fixture_paths.project .. '/scripts/run.sh',
+    }) do
+      local paths, _, _, wider = shell.search_paths_for(file)
+      wider(function(more)
+        print(table.concat(paths, ',') .. ' | ' .. table.concat(more or { 'nothing' }, ','))
+      end)
+    end
+    print(shell.glob_for(home))
+    print(tostring(shell.is_home_shell_path(home .. '/.local/lib/shell/loader.sh')))
+  "
+}
+startup='.bashrc,.bash_profile,.profile,.zshenv,.zprofile,.zshrc'
+expected="$(
+  cat <<EOF
+$library_home/.bashrc | $library_home/.local/lib/shell/loader.sh
+$library_home/.local/lib/shell | $library_home/.bashrc,$library_home/.local/lib/shell/loader.sh
+$library_real/.workspace-extra/home/.bashrc | $library_home/.bashrc,$library_home/.local/lib/shell/loader.sh
+$project | nothing
+{$startup}
+false
+EOF
+)"
+_assert_eq "shell: libraries and the rest of HOME are named apart from the usual paths" \
+  "$expected" "$(_library_paths home "{ '.local/lib/shell/loader.sh', '.local/lib/shell/gone.sh' }")"
+
+expected="$(
+  cat <<EOF
+$library_home/.bashrc | $library_home/.local/lib/shell/loader.sh
+$library_home/.local/lib/shell | nothing
+$library_real/.workspace-extra/home/.bashrc | $library_real/.workspace-extra/home/.local/lib/shell/loader.sh
+$project | nothing
+{$startup}
+false
+EOF
+)"
+_assert_eq "shell: without a HOME workspace an overlay has only its own libraries" \
+  "$expected" "$(_library_paths nil "function(done) done({ '.local/lib/shell/loader.sh' }) end")"
+
+# Installed programs: scripts and compiled ones, both without an extension.
+program_home="$tmp/program-home"
+mkdir -p "$program_home/tools/a/bin" "$program_home/tools/b/bin" "$program_home/odd/a/bin"
+printf '#!/bin/sh\n' | tee "$program_home/tools/a/bin/script" >"$program_home/odd/a/bin/a{b"
+printf '\177ELF\001' | tee "$program_home/tools/b/bin/linux" >"$program_home/odd/a/bin/linux"
+printf '\317\372\355\376' >"$program_home/tools/b/bin/mac"
+: >"$program_home/tools/b/bin/empty"
+_set_fixture_paths program_home="$program_home"
+result=$(_nvim_lua "
+  vim.env.HOME = fixture_paths.program_home
+  package.loaded['nvim_workspace.core.workspace'] = nil
+  local home = fixture_paths.program_home
+  local shell = require('nvim_workspace.shell')
+  for _, globs in ipairs({ { 'tools/*/bin/*' }, { 'tools/a/bin/*' }, { 'odd/*/bin/*' } }) do
+    require('nvim_workspace').setup({
+      workspace = { home_workspace_detector = function() return home end },
+      shell = { home_files = {}, home_globs = globs },
+    })
+    print(shell.glob_for(home))
+    print(table.concat((shell.search_paths_for(home .. '/' .. globs[1]:gsub('%*', 'a'))), ','))
+  end
+")
+expected="$(
+  cat <<EOF
+{tools/a/bin/script,tools/b/bin/empty}
+$program_home/tools/a/bin/script,$program_home/tools/b/bin/empty
+tools/a/bin/*
+$program_home/tools/a/bin/script
+odd/*/bin/*
+$program_home/odd/a/bin/a{b
+EOF
+)"
+_assert_eq "shell: compiled programs are neither searched nor given to bashls" "$expected" "$result"
+
 result=$(_nvim_lua "
   local shell = require('nvim_workspace.shell')
   local called = nil

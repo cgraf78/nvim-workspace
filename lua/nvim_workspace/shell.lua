@@ -17,6 +17,9 @@ local defaults = {
   },
   home_globs = {},
   home_dirs = {},
+  -- Libraries that HOME shell files load, searched when nothing else has a definition:
+  -- HOME-relative paths, or a function that calls its argument with them.
+  home_libraries = {},
   overlay = {
     enabled = false,
     root_prefix = nil,
@@ -65,6 +68,7 @@ local function shell_config()
     home_files = copy_list(raw.home_files or defaults.home_files),
     home_globs = copy_list(raw.home_globs or defaults.home_globs),
     home_dirs = copy_list(raw.home_dirs or defaults.home_dirs),
+    home_libraries = raw.home_libraries or defaults.home_libraries,
     overlay = overlay,
     home_file_lookup = {},
   }
@@ -116,13 +120,47 @@ local function path_matches_glob(relative, pattern)
   return ok and vim.fn.match(relative, regex) == 0
 end
 
-local function glob_patterns(config)
+-- Whether the file is a compiled program. Installed ones lie beside scripts without an
+-- extension, so that a glob cannot leave them out.
+local function is_compiled(path)
+  local file = uv.fs_open(path, "r", 0)
+  local magic = file and uv.fs_read(file, 4, 0)
+  if file then
+    uv.fs_close(file)
+  end
+  return magic == "\127ELF"
+    or magic == "\207\250\237\254"
+    or magic == "\206\250\237\254"
+    or magic == "\202\254\186\190"
+end
+
+-- The pattern itself, or the scripts that it matches when there are compiled programs too.
+-- bashls reads those as shell text, which can keep it from answering for many seconds.
+local function script_patterns(base, pattern)
+  local scripts, compiled = {}, false
+  local ok, matches = pcall(vim.fn.glob, base .. pattern, false, true)
+  for _, path in ipairs(ok and matches or {}) do
+    if vim.fn.filereadable(path) == 1 then
+      local relative = path:sub(#base + 1)
+      if is_compiled(path) then
+        compiled = true
+      elseif relative:find("[^%w%._/+@-]") then
+        return { pattern }
+      else
+        scripts[#scripts + 1] = relative
+      end
+    end
+  end
+  return compiled and scripts or { pattern }
+end
+
+local function glob_patterns(config, base)
   local patterns = {}
   for _, path in ipairs(config.home_files) do
     patterns[#patterns + 1] = path
   end
   for _, pattern in ipairs(config.home_globs) do
-    patterns[#patterns + 1] = pattern
+    vim.list_extend(patterns, script_patterns(base, pattern))
   end
   for _, item in ipairs(config.home_dirs) do
     if type(item) == "table" and type(item.glob) == "string" and item.glob ~= "" then
@@ -289,12 +327,13 @@ end
 
 function M.glob_for(root)
   local config = shell_config()
-  local patterns = glob_patterns(config)
   if root and normalize(root) == home() then
-    return braced(patterns) or config.recursive_glob
+    return braced(glob_patterns(config, home() .. "/")) or config.recursive_glob
   end
   if root and is_overlay_root(root, config) then
-    return braced(prefixed(patterns, config.overlay.home_dir .. "/")) or config.recursive_glob
+    local prefix = config.overlay.home_dir .. "/"
+    local patterns = glob_patterns(config, normalize(root) .. "/" .. prefix)
+    return braced(prefixed(patterns, prefix)) or config.recursive_glob
   end
   return config.recursive_glob
 end
@@ -311,13 +350,13 @@ local function append_glob(paths, pattern)
 
   table.sort(matches)
   for _, path in ipairs(matches) do
-    if vim.fn.filereadable(path) == 1 then
+    if vim.fn.filereadable(path) == 1 and not is_compiled(path) then
       paths[#paths + 1] = path
     end
   end
 end
 
-local function home_search_paths(root, path_prefix)
+local function home_search_paths(root, path_prefix, without_programs)
   local config = shell_config()
   root = normalize(root or home())
   path_prefix = path_prefix or ""
@@ -330,7 +369,7 @@ local function home_search_paths(root, path_prefix)
     end
   end
 
-  for _, pattern in ipairs(config.home_globs) do
+  for _, pattern in ipairs(without_programs and {} or config.home_globs) do
     append_glob(paths, root .. "/" .. path_prefix .. pattern)
   end
 
@@ -347,17 +386,78 @@ local function home_search_paths(root, path_prefix)
   return paths
 end
 
+-- The libraries that HOME shell files load, with a full path: `done(paths)`.
+local function library_paths(root, path_prefix, done)
+  local function answer(libraries)
+    local paths = {}
+    for _, library in ipairs(type(libraries) == "table" and libraries or {}) do
+      local path = root .. "/" .. path_prefix .. library
+      if vim.fn.filereadable(path) == 1 then
+        paths[#paths + 1] = path
+      end
+    end
+    done(paths)
+  end
+
+  local libraries = shell_config().home_libraries
+  if type(libraries) == "function" then
+    libraries(answer)
+  else
+    answer(libraries)
+  end
+end
+
+-- What a file can load from the HOME shell workspace that it is only a part of. Nothing
+-- loads a program or a test, but both have functions with everyday names.
+local function home_and_libraries(done)
+  local paths = home_search_paths(home(), "", true)
+  local globs = vim.list_extend(copy_list(shell_config().file_globs), { "!test/", "!tests/" })
+  library_paths(home(), "", function(libraries)
+    done(vim.list_extend(paths, libraries), globs)
+  end)
+end
+
+--- Where to search for the definition of a function that `path` calls: the paths, the
+--- file globs, the root, and a function that finds more: `wider(done)` calls
+--- `done(paths, globs)`, with nil if there are none. Search those only when nothing else
+--- has a definition.
 function M.search_paths_for(path)
   local config = shell_config()
   local root = M.root_for(path)
   if normalize(root) == home() then
-    return home_search_paths(root), nil, root
+    return home_search_paths(root),
+      nil,
+      root,
+      function(done)
+        library_paths(home(), "", done)
+      end
   end
   if is_overlay_root(root, config) then
-    return home_search_paths(root, config.overlay.home_dir .. "/"), nil, root
+    local prefix = config.overlay.home_dir .. "/"
+    return home_search_paths(root, prefix),
+      nil,
+      root,
+      function(done)
+        -- An overlay is a part of HOME, and its files call functions of the other parts.
+        if workspace().find_home_repo_root() == home() then
+          home_and_libraries(done)
+        else
+          library_paths(normalize(root), prefix, done)
+        end
+      end
   end
 
-  return { root }, shell_file_globs(), root
+  return { root },
+    shell_file_globs(),
+    root,
+    function(done)
+      -- A library of HOME that is opened itself, but no other project.
+      if not workspace().find_vcs_root(root) and workspace().find_repo_root(root) == home() then
+        home_and_libraries(done)
+      else
+        done(nil)
+      end
+    end
 end
 
 function M.before_init(_, config)

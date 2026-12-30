@@ -2,6 +2,10 @@ local M = {}
 
 local list = require("nvim_workspace.core.list")
 local lsp = require("nvim_workspace.core.lsp")
+local uv = require("nvim_workspace.core.uv")
+
+-- How long a function that has to return waits for the list of libraries.
+local library_timeout_ms = 3000
 
 local definition_method = "textDocument/definition"
 
@@ -249,7 +253,20 @@ local function edit_location(location)
     return true
   end
 
-  vim.cmd("edit +" .. location.line .. " " .. vim.fn.fnameescape(location.path))
+  local current = vim.api.nvim_buf_get_name(0)
+  if
+    location.path == current
+    or (current ~= "" and uv.fs_realpath(location.path) == uv.fs_realpath(current))
+  then
+    -- Opening it again would fail with unsaved changes. The file on disk, where the line
+    -- comes from, can be longer than the text here.
+    vim.cmd("normal! m'")
+    local line = math.min(location.line, vim.api.nvim_buf_line_count(0))
+    vim.api.nvim_win_set_cursor(0, { line, 0 })
+    vim.cmd("normal! ^zv")
+  else
+    vim.cmd("edit +" .. location.line .. " " .. vim.fn.fnameescape(location.path))
+  end
   if location.col > 0 then
     pcall(vim.api.nvim_win_set_cursor, 0, { location.line, location.col - 1 })
   end
@@ -271,22 +288,27 @@ local function shell_definition_pattern(symbol)
     .. "([[:space:]]*\\(\\))?[[:space:]]*\\{"
 end
 
-local function rg_matches(code, output)
-  if code > 1 then
-    return {}
-  end
-
-  local matches = {}
+-- rg also ends with an error when it could not read one of the folders. What it has found
+-- in the others counts.
+local function rg_matches(output)
+  -- A file that two of the search paths contain is reported twice. It is still only one
+  -- definition, which the caller can go to.
+  local matches, seen = {}, {}
   for line in output:gmatch("[^\n]+") do
     local ok, item = pcall(vim.json.decode, line)
     if ok and item.type == "match" and item.data then
       local path = item.data.path and item.data.path.text
       local submatch = item.data.submatches and item.data.submatches[1]
-      if path and submatch then
+      local lnum = item.data.line_number or 1
+      local key = path and path .. ":" .. lnum
+      if key and submatch and not seen[key] then
+        seen[key] = true
         matches[#matches + 1] = {
           path = path,
-          line = item.data.line_number or 1,
+          line = lnum,
           col = (submatch.start or 0) + 1,
+          -- Inside an `if`, mostly: what to use when the real function is missing.
+          indented = ((item.data.lines or {}).text or ""):match("^%s") ~= nil,
         }
       end
     end
@@ -309,8 +331,9 @@ end
 
 -- What to search for the definition of a shell function: the arguments for rg, and
 -- `index_root` if that must not run because the repository is too large. Nil if there
--- is nothing to search.
-local function shell_search(symbol, bufnr)
+-- is nothing to search. `libraries` are the paths and globs for the later search in the
+-- rest of HOME.
+local function shell_search(symbol, bufnr, libraries)
   if not shell_identifier(symbol) then
     return nil
   end
@@ -325,7 +348,12 @@ local function shell_search(symbol, bufnr)
     return nil
   end
 
-  local search_paths, globs, root = policy.search_paths_for(path)
+  local search_paths, globs, root
+  if libraries then
+    search_paths, globs = libraries.paths, libraries.globs
+  else
+    search_paths, globs, root = policy.search_paths_for(path)
+  end
   if type(search_paths) ~= "table" or #search_paths == 0 then
     return nil
   end
@@ -348,6 +376,14 @@ local function shell_search(symbol, bufnr)
     "--regexp",
     shell_definition_pattern(symbol),
   }
+  if libraries then
+    -- Files in the folders of HOME can be links.
+    args[#args + 1] = "--follow"
+  end
+  if not globs then
+    -- Folders of HOME. An example in a text is no definition.
+    vim.list_extend(args, { "--glob", "!*.md" })
+  end
   for _, glob in ipairs(globs or {}) do
     args[#args + 1] = "--glob"
     args[#args + 1] = glob
@@ -355,16 +391,52 @@ local function shell_search(symbol, bufnr)
   return { args = vim.list_extend(args, search_paths) }
 end
 
---- All definitions of a shell function, found while the editor waits. Finds nothing in
---- a repository that is too large to search.
-function M.shell_locations(symbol, bufnr)
-  local search = shell_search(symbol, bufnr or vim.api.nvim_get_current_buf())
+-- The paths and globs of the rest of HOME: `done(libraries)`, with nil if there are none.
+local function find_libraries(bufnr, done)
+  local policy = shell_policy()
+  local path = vim.api.nvim_buf_get_name(bufnr)
+  if path == "" or not policy or type(policy.search_paths_for) ~= "function" then
+    done(nil)
+    return
+  end
+  local _, _, _, wider = policy.search_paths_for(path)
+  if type(wider) ~= "function" then
+    done(nil)
+    return
+  end
+  wider(function(paths, globs)
+    done(type(paths) == "table" and #paths > 0 and { paths = paths, globs = globs } or nil)
+  end)
+end
+
+local function shell_locations(symbol, bufnr, libraries)
+  local search = shell_search(symbol, bufnr, libraries)
   if not search or not search.args or vim.fn.executable("rg") ~= 1 then
     return {}
   end
 
   local output = vim.fn.system(search.args)
-  return rg_matches(vim.v.shell_error, output)
+  return rg_matches(output)
+end
+
+-- The same in the rest of HOME.
+local function library_locations(symbol, bufnr)
+  local answered, libraries = false, nil
+  find_libraries(bufnr, function(found)
+    answered, libraries = true, found
+  end)
+  vim.wait(library_timeout_ms, function()
+    return answered
+  end, 5)
+  return libraries and shell_locations(symbol, bufnr, libraries) or {}
+end
+
+--- All definitions of a shell function, found while the editor waits. Finds nothing in
+--- a repository that is too large to search.
+function M.shell_locations(symbol, bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local locations = shell_locations(symbol, bufnr)
+  return #locations > 0 and locations or library_locations(symbol, bufnr)
 end
 
 -- Whether `text` begins the definition of `symbol`, as shell_definition_pattern() says.
@@ -454,8 +526,8 @@ end
 
 -- Find all definitions in the background: `done(locations, too_large)`. Returns a
 -- function that gives up.
-local function find_shell_locations(symbol, bufnr, done)
-  local search = shell_search(symbol, bufnr)
+local function find_shell_locations(symbol, bufnr, done, libraries)
+  local search = shell_search(symbol, bufnr, libraries)
   if search and search.index_root then
     return search_index(symbol, search, function(locations)
       done(locations, #locations == 0)
@@ -469,7 +541,7 @@ local function find_shell_locations(symbol, bufnr, done)
   -- Neovim 0.9 has only this one.
   if not vim.system then
     local output = vim.fn.system(search.args)
-    done(rg_matches(vim.v.shell_error, output))
+    done(rg_matches(output))
     return function() end
   end
 
@@ -477,8 +549,7 @@ local function find_shell_locations(symbol, bufnr, done)
   local process = vim.system(search.args, { text = true }, function(result)
     vim.schedule(function()
       if not stopped then
-        -- A process that died from a signal has exit code 0.
-        done(rg_matches(result.signal == 0 and result.code or 2, result.stdout or ""))
+        done(rg_matches(result.signal == 0 and result.stdout or ""))
       end
     end)
   end)
@@ -488,38 +559,147 @@ local function find_shell_locations(symbol, bufnr, done)
   end
 end
 
--- The one definition to go to, or nil and "multiple" or "missing".
+-- The same in the rest of HOME.
+local function find_library_locations(symbol, bufnr, done)
+  local stopped, stop = false, nil
+  find_libraries(bufnr, function(libraries)
+    if stopped then
+      return
+    end
+    if libraries then
+      stop = find_shell_locations(symbol, bufnr, done, libraries)
+    else
+      done({})
+    end
+  end)
+  return function()
+    stopped = true
+    if stop then
+      stop()
+    end
+  end
+end
+
+-- The lines of the buffer that define the function.
+local function lines_defining(symbol, bufnr)
+  local lines = {}
+  if shell_identifier(symbol) then
+    for number, text in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+      if text:find(symbol, 1, true) and defines(symbol, text) then
+        lines[#lines + 1] = number
+      end
+    end
+  end
+  return lines
+end
+
+-- Whether the word at the cursor is the name of a variable: `$name`, `${name`, `name=`.
+local function on_variable(bufnr)
+  local cursor = vim.api.nvim_win_get_cursor(0)
+  local line = vim.api.nvim_buf_get_lines(bufnr, cursor[1] - 1, cursor[1], false)[1] or ""
+  local first = cursor[2] + 1
+  if not line:sub(first, first):match("[%w_]") then
+    return false
+  end
+  while line:sub(first - 1, first - 1):match("[%w_]") do
+    first = first - 1
+  end
+  local before, word = line:sub(1, first - 1), line:match("^[%w_]+", first)
+  local after = line:sub(first + #word)
+  return before:match("%$$") ~= nil
+    or before:match("%${[#!]?$") ~= nil
+    or (after:match("^%+?=") ~= nil and before:match("[%w/.:-]$") == nil)
+end
+
+-- The definition in the file that the buffer names, as a shell file names the libraries
+-- that it loads. A library can have copies, so the longest end of a path counts. Nil if
+-- two are named equally.
+local function named_location(locations, bufnr)
+  local text = table.concat(vim.api.nvim_buf_get_lines(bufnr or 0, 0, -1, false), "\n")
+  local best, longest, tied = nil, 0, false
+  for _, location in ipairs(locations) do
+    local length, tail = 0, nil
+    local parts = vim.split(location.path, "/", { plain = true, trimempty = true })
+    for index = #parts, 1, -1 do
+      tail = tail and parts[index] .. "/" .. tail or parts[index]
+      -- After the start of a word it would be another name.
+      if not text:find("%f[%w_.-]" .. vim.pesc(tail) .. "%f[^%w_.-]") then
+        break
+      end
+      length = length + 1
+    end
+    -- One word without an extension can be anything.
+    if length == 1 and not parts[#parts]:find("%.%a+$") then
+      length = 0
+    end
+    if length > longest then
+      best, longest, tied = location, length, false
+    elseif length == longest then
+      tied = true
+    end
+  end
+  return not tied and best or nil
+end
+
+-- The one definition to go to, or nil and "multiple" or "missing". "fallbacks" means that
+-- all of them are indented, so that the real one can be in a file not searched yet.
 local function choose_location(locations, bufnr)
   if #locations == 1 then
     return locations[1]
   end
-  if #locations > 1 then
-    local current = vim.api.nvim_buf_get_name(bufnr or 0)
-    local current_matches = vim.tbl_filter(function(location)
-      return location.path == current
-    end, locations)
-    if #current_matches == 1 then
-      return current_matches[1]
-    end
-
-    -- Prefer non-test paths when fixtures duplicate real shell functions.
-    -- This keeps fallback navigation useful in source trees with test copies
-    -- while still returning "multiple" for genuinely ambiguous production code.
-    local non_test_matches = vim.tbl_filter(function(location)
-      return not location.path:match("/tests?/")
-    end, locations)
-    if #non_test_matches == 1 then
-      return non_test_matches[1]
-    end
+  if #locations == 0 then
+    return nil, "missing"
   end
-  if #locations > 1 then
+
+  local current = vim.api.nvim_buf_get_name(bufnr or 0)
+  local current_matches = vim.tbl_filter(function(location)
+    return location.path == current
+  end, locations)
+  if #current_matches == 1 then
+    return current_matches[1]
+  end
+
+  -- Prefer non-test paths when fixtures duplicate real shell functions.
+  -- This keeps fallback navigation useful in source trees with test copies
+  -- while still returning "multiple" for genuinely ambiguous production code.
+  local non_test_matches = vim.tbl_filter(function(location)
+    return not location.path:match("/tests?/")
+  end, locations)
+  if #non_test_matches == 1 then
+    return non_test_matches[1]
+  end
+  if #current_matches > 0 or #non_test_matches == 0 then
     return nil, "multiple"
   end
-  return nil, "missing"
+
+  local real = vim.tbl_filter(function(location)
+    return not location.indented
+  end, non_test_matches)
+  if #real == 1 then
+    return real[1]
+  end
+  if #real > 1 then
+    local named = named_location(real, bufnr)
+    if named then
+      return named
+    end
+  end
+  return nil, #real == 0 and "fallbacks" or "multiple"
 end
 
 function M.shell_location(symbol, bufnr)
-  return choose_location(M.shell_locations(symbol, bufnr), bufnr)
+  bufnr = bufnr or vim.api.nvim_get_current_buf()
+  local own = lines_defining(symbol, bufnr)
+  if #own == 1 then
+    return { path = vim.api.nvim_buf_get_name(bufnr), line = own[1], col = 1 }
+  end
+  local locations = M.shell_locations(symbol, bufnr)
+  local location, reason = choose_location(locations, bufnr)
+  if reason == "fallbacks" then
+    location = choose_location(vim.list_extend(library_locations(symbol, bufnr), locations), bufnr)
+    reason = not location and "multiple" or nil
+  end
+  return location, reason
 end
 
 local function shell_filetype(bufnr)
@@ -635,6 +815,7 @@ local function request_lsp_definition(bufnr, on_empty)
 
   local win = vim.api.nvim_get_current_win()
   local cursor = vim.api.nvim_win_get_cursor(win)
+  local tick = vim.api.nvim_buf_get_changedtick(bufnr)
   local tagname = vim.fn.expand("<cword>")
   local from = vim.fn.getpos(".")
   from[1] = bufnr
@@ -660,12 +841,15 @@ local function request_lsp_definition(bufnr, on_empty)
       return
     end
 
-    vim.api.nvim_win_call(win, function()
-      -- Fallback uses <cword>/<cfile>, so restore the original cursor before
-      -- trying literal paths or shell-symbol lookup after an async response.
-      pcall(vim.api.nvim_win_set_cursor, win, cursor)
-      on_empty()
-    end)
+    -- What follows can take the user to another file. Not when they have gone on.
+    if
+      vim.api.nvim_get_current_win() ~= win
+      or vim.api.nvim_buf_get_changedtick(bufnr) ~= tick
+      or not vim.deep_equal(vim.api.nvim_win_get_cursor(win), cursor)
+    then
+      return
+    end
+    on_empty()
   end)
   return true
 end
@@ -801,8 +985,55 @@ end
 M["goto"] = function()
   local win, bufnr = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   local path_first = config().path_first_filetypes[vim.bo[bufnr].filetype] == true
-  local searched, too_large = false, false
+  local searched, too_large, ambiguous = false, false, false
+  local elsewhere
+  local variable = shell_filetype(bufnr) and on_variable(bufnr)
   stop_background()
+
+  -- Runs one of the two searches: `finish(locations)`.
+  local function search_shell(continue, find, finish)
+    local symbol = vim.fn.expand("<cword>")
+    continue(
+      function(done)
+        return find(symbol, bufnr, function(locations, large)
+          done({ locations = locations, large = large })
+        end)
+      end,
+      "Searching for the definition of " .. symbol,
+      function(answer)
+        too_large = too_large or answer.large
+        finish(answer.locations)
+      end
+    )
+  end
+
+  -- What the rest of HOME and its libraries have, searched once: `finish(locations)`.
+  local function search_libraries(continue, finish)
+    search_shell(continue, function(symbol, buffer, done)
+      if elsewhere then
+        done(elsewhere)
+        return function() end
+      end
+      return find_library_locations(symbol, buffer, done)
+    end, function(locations)
+      elsewhere = locations
+      finish(locations)
+    end)
+  end
+
+  -- Go to one of the locations, or call `missing`.
+  local function go_to_one(locations, missing)
+    local location, reason = choose_location(locations, bufnr)
+    if location then
+      edit_location(location)
+      return
+    end
+    if reason ~= "missing" then
+      ambiguous = true
+      notify("multiple shell definitions found for " .. vim.fn.expand("<cword>"))
+    end
+    missing()
+  end
 
   -- Search for the shell function at the cursor, and call `missing` without one.
   local function shell_definition(continue, missing)
@@ -810,46 +1041,69 @@ M["goto"] = function()
       missing()
       return
     end
-
     searched = true
-    local symbol = vim.fn.expand("<cword>")
-    continue(
-      function(done)
-        return find_shell_locations(symbol, bufnr, function(locations, large)
-          done({ locations = locations, large = large })
-        end)
-      end,
-      "Searching for the definition of " .. symbol,
-      function(answer)
-        too_large = answer.large
-        local location, reason = choose_location(answer.locations, bufnr)
-        if location then
-          edit_location(location)
-          return
-        end
-        if reason == "multiple" then
-          notify("multiple shell definitions found for " .. symbol)
-        end
+    search_shell(continue, find_shell_locations, function(locations)
+      local _, reason = choose_location(locations, bufnr)
+      if reason ~= "fallbacks" then
+        go_to_one(locations, missing)
+        return
+      end
+      search_libraries(continue, function(others)
+        go_to_one(vim.list_extend(vim.deepcopy(locations), others), missing)
+      end)
+    end)
+  end
+
+  -- The same in the rest of HOME and its libraries. Only after everything else, so that a
+  -- function of the same name there never replaces what the language server knows.
+  local function library_definition(continue, missing)
+    if ambiguous or too_large or variable or not shell_filetype(bufnr) then
+      missing()
+      return
+    end
+    search_libraries(continue, function(locations)
+      go_to_one(locations, missing)
+    end)
+  end
+
+  -- Only a library that the file names. That is certain, and the language server can be
+  -- busy for seconds after its start.
+  local function named_definition(continue, missing)
+    if ambiguous or too_large then
+      missing()
+      return
+    end
+    search_libraries(continue, function(locations)
+      local named = named_location(locations, bufnr)
+      if named then
+        edit_location(named)
+      else
         missing()
       end
-    )
+    end)
+  end
+
+  local function report_missing(lsp_empty)
+    if too_large then
+      notify(
+        "No definition found in the search index, and this repository is too large to "
+          .. "search without one. Try the text picker (:WorkspaceGrep).",
+        vim.log.levels.INFO
+      )
+    elseif lsp_empty then
+      notify("No locations found", vim.log.levels.INFO)
+    else
+      notify(
+        'method "textDocument/definition" is not supported by any server activated for this buffer'
+      )
+    end
   end
 
   local function last_step(continue, lsp_empty)
     shell_definition(continue, function()
-      if too_large then
-        notify(
-          "No definition found in the search index, and this repository is too large to "
-            .. "search without one. Try the text picker (:WorkspaceGrep).",
-          vim.log.levels.INFO
-        )
-      elseif lsp_empty then
-        notify("No locations found", vim.log.levels.INFO)
-      else
-        notify(
-          'method "textDocument/definition" is not supported by any server activated for this buffer'
-        )
-      end
+      library_definition(continue, function()
+        report_missing(lsp_empty)
+      end)
     end)
   end
 
@@ -875,11 +1129,23 @@ M["goto"] = function()
   -- Configured HOME shell paths use a bounded local index that is often faster
   -- and more complete than waiting for bashls on helper functions.
   local function definition()
-    if prefer_shell_definition(bufnr) then
-      shell_definition(in_key_press, ask_server)
-    else
+    if variable or not prefer_shell_definition(bufnr) then
       ask_server()
+      return
     end
+    -- The file itself comes before all others.
+    local own = lines_defining(vim.fn.expand("<cword>"), bufnr)
+    if #own == 1 then
+      edit_location({ path = vim.api.nvim_buf_get_name(bufnr), line = own[1], col = 1 })
+      return
+    end
+    if #own > 1 then
+      ask_server()
+      return
+    end
+    shell_definition(in_key_press, function()
+      named_definition(in_key_press, ask_server)
+    end)
   end
 
   -- Shell-like files often contain quoted real paths while shell LSP coverage is

@@ -242,10 +242,15 @@ require("nvim_workspace").setup({
       { prefix = ".config/shell/", glob = ".config/shell/**/*@(.sh|.bash)" },
       { prefix = ".local/bin/", direct = true },
     },
+    home_libraries = { ".local/lib/shell/loader.sh" },
     overlay = { enabled = true, root_prefix = ".workspace-" },
   },
 })
 ```
+
+`home_libraries` names libraries that those files load, as a list or as a
+function that gets a callback for one. Navigation searches them when those files
+have no definition.
 
 ## Navigation
 
