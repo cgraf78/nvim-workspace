@@ -1490,7 +1490,12 @@ result=$(PATH="$bin:$PATH" RG_LOG=rg-share _nvim_lua "$shell_file$searches"'
   vim.wait = function(ms, ...)
     times[#times + 1] = ms
     if #times == 2 then
-      vim.defer_fn(function() exits[1]({ code = 1, signal = 0, stdout = "" }) end, 20)
+      -- A timer alone can end a few milliseconds early: it counts from an older look at the
+      -- clock.
+      vim.schedule(function()
+        vim.uv.sleep(20)
+        exits[1]({ code = 1, signal = 0, stdout = "" })
+      end)
     elseif #times == 3 then
       -- From here on the time is over.
       ms = 0
@@ -1500,7 +1505,7 @@ result=$(PATH="$bin:$PATH" RG_LOG=rg-share _nvim_lua "$shell_file$searches"'
   navigation.follow()
   vim.wait = wait
   -- The file of the buffer, this folder, and the libraries.
-  print(#times, times[1] <= 20000, times[3] <= times[2] - 15, place(), running)
+  print(#times, times[1] <= 20000, times[3] <= times[2] - 19, place(), running)
   exits[2](found())
   wait(20000, function() return place():find("target") ~= nil end, 5)
   print(place())
@@ -1508,25 +1513,26 @@ result=$(PATH="$bin:$PATH" RG_LOG=rg-share _nvim_lua "$shell_file$searches"'
 _assert_eq "navigation: all searches of a key share the time that it may take" \
   "$(printf '3 true true current.sh:1:0 2\ntarget.sh:3:0')" "$result"
 
-# `<F5>` and what is typed with it. The search runs when the time of the key is over, and has
-# its answer `ms` later, or none. Prints how long the key was given in the end.
+# `<F5>` and what is typed with it. The search runs when the time of the key is over. With
+# `answers`, it has its answer in the time that the key gets for what is typed ahead. Prints
+# how long the key was given in the end.
 # shellcheck disable=SC2016 # Lua
 typed_ahead=$searches'
 local ready = require("nvim_workspace.core.ready")
 local wait, last = vim.wait, nil
 ready.quiet_ms = 40000
 -- Without `keys`, it is a click, and something else has typed already.
-local function press(keys, ms)
+local function press(keys, answers)
   vim.wait = function(left, ...)
     last = left
     -- The time of the key, but only once the search runs.
     if left <= 20000 and #exits > 0 then
-      if ms then
-        vim.defer_fn(function() exits[1](found()) end, ms)
-      end
       return wait(0, ...)
     end
-    return wait(left > 20000 and not ms and 0 or left, ...)
+    if left > 20000 and answers then
+      vim.schedule(function() exits[1](found()) end)
+    end
+    return wait(left > 20000 and not answers and 0 or left, ...)
   end
   if keys then
     vim.keymap.set("n", "<F5>", navigation.follow)
@@ -1540,7 +1546,7 @@ end
 '
 
 result=$(PATH="$bin:$PATH" RG_LOG=rg-ahead _nvim_lua "$shell_file$typed_ahead"'
-  print(press("x", 50), place(), vim.api.nvim_get_current_line() == ("three"):sub(2))
+  print(press("x", true), place(), vim.api.nvim_get_current_line() == ("three"):sub(2))
   vim.cmd("silent undo | buffer #")
   print(vim.api.nvim_get_current_line())
 ')
@@ -1548,7 +1554,7 @@ _assert_eq "navigation: what is typed right after the key still waits for the pl
   "$(printf 'longer target.sh:3:0 true\ntarget_fn')" "$result"
 
 result=$(PATH="$bin:$PATH" RG_LOG=rg-special _nvim_lua "$shell_file$typed_ahead"'
-  print(press("<Down>x", 50), place(), vim.api.nvim_get_current_line() == ("four"):sub(2))
+  print(press("<Down>x", true), place(), vim.api.nvim_get_current_line() == ("four"):sub(2))
 ')
 _assert_eq "navigation: so does a key without a character" \
   "longer target.sh:4:0 true" "$result"
