@@ -274,9 +274,15 @@ project, is waited for in the background. After half a second a message says so,
 ten seconds another one that there is no answer. A server that has the question can still
 answer later. Moving the cursor, typing, or going to another window or file ends the wait.
 
-A search or a file that takes long does not block the editor for good: any key ends
-the wait and does nothing else, and after half a second a message says so. A
-repository that `large_root_detector` calls large is never searched with `rg`. The
+A search or a file that takes long does not block the editor. The key waits for it less
+than a tenth of a second, and then it goes on in the background as above: a message
+says so, and going on with the work ends it. What was typed in that first moment is for
+the place where the key leads, and is dropped if that is not found in time. In a
+macro, the key waits for them until the jump, but after 0.15 seconds the next keys of the
+macro end that and are dropped. A language server and what follows its answer are never
+waited for like this.
+
+A repository that `large_root_detector` calls large is never searched with `rg`. The
 registered grep sources are asked for the definition instead.
 
 Use `setup({ navigation = ... })` to adjust the generic policy:

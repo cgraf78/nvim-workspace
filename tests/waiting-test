@@ -38,6 +38,8 @@ local function configure(navigation)
 end
 configure()
 local follow = require("nvim_workspace.navigation").follow
+-- A slow machine still answers within the key press. `navigation-test` has what does not.
+require("nvim_workspace.core.ready").key_press_ms = 20000
 
 -- What the user is told: notes, and the message while a key waits.
 local notes, shown = {}, {}

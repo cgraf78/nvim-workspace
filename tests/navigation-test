@@ -12,6 +12,28 @@ set -eo pipefail
 
 echo "=== navigation integration ==="
 
+# A slow machine still answers within the key press. `as_shipped()` is for the cases about
+# what does not.
+# shellcheck disable=SC2016,SC2034 # Lua, used by _nvim_lua
+LUA_FIRST='
+local shipped
+-- Not loaded from here: it would take the HOME that the case has not set yet.
+package.preload["nvim_workspace.core.ready"] = function(name)
+  local ready = dofile(assert(package.searchpath(name, package.path)))
+  shipped, ready.key_press_ms = ready.key_press_ms, 20000
+  return ready
+end
+local function as_shipped()
+  require("nvim_workspace.core.ready").key_press_ms = shipped
+end
+-- Nothing waits any more once `started()`. Returns a function that ends this.
+local function no_time_after(started)
+  local wait = vim.wait
+  vim.wait = function(ms, ...) return wait(started() and 0 or ms, ...) end
+  return function() vim.wait = wait end
+end
+'
+
 tmp=$(_realpath "$(_tmpdir)")
 home="$tmp/home"
 project="$tmp/project"
@@ -1185,8 +1207,10 @@ result=$(PATH="$bin:$PATH" NAV_RG_MODE=never RG_LOG=rg-never _nvim_lua "$shell_f
     process = system(command, ...)
     return process
   end
+  local again = no_time_after(function() return process end)
   vim.keymap.set("n", "<F5>", navigation.follow)
   vim.api.nvim_feedkeys(vim.keycode("<F5>ddx"), "tx", false)
+  again()
   print(place(), #notes, vim.api.nvim_buf_line_count(0))
   print(process:wait(20000).signal)
 ')
@@ -1330,8 +1354,10 @@ result=$(PATH="$bin:$PATH" RG_LOG=rg-index-stop _nvim_lua "$shell_file"'
     answers[#answers + 1] = done
     return function() ended = ended + 1 end
   end)
+  local again = no_time_after(function() return #answers == 4 end)
   vim.keymap.set("n", "<F5>", navigation.follow)
   vim.api.nvim_feedkeys(vim.keycode("<F5>dd"), "tx", false)
+  again()
   for _, done in ipairs(answers) do
     done({ project .. "/lib/target.sh:7:1:target_fn() {" })
   end
@@ -1353,6 +1379,7 @@ mkdir -p "$tmp/dead"
 result=$(PATH="$bin:$PATH" SLOW=$tmp/dead RG_LOG=rg-dead _nvim_lua "$SLOW_MOUNT_LUA$shell_file$server"'
   vim.cmd.cd(SLOW)
   looked = {}
+  as_shipped()
   local asked = 0
   vim.lsp.buf_request_all = function() asked = asked + 1 end
   vim.bo.filetype = "lua"
@@ -1362,6 +1389,7 @@ result=$(PATH="$bin:$PATH" SLOW=$tmp/dead RG_LOG=rg-dead _nvim_lua "$SLOW_MOUNT_
   navigation.follow()
   vim.lsp.get_clients = function() return {} end
   navigation.follow()
+  vim.wait(20000, function() return place():find("target") ~= nil end, 5)
   print(asked, place(), "looked: " .. table.concat(looked, " "))
 ')
 _assert_eq "navigation: a dead current directory keeps neither the server nor a file back" \
@@ -1374,12 +1402,15 @@ result=$(PATH="$bin:$PATH" SLOW=$tmp/dead RG_LOG=rg-late _nvim_lua "$SLOW_MOUNT_
   vim.cmd.cd(SLOW)
   vim.bo.filetype = "lua"
   vim.api.nvim_buf_set_lines(0, 0, 1, false, { "deep/only-here.sh" })
-  vim.defer_fn(open_gate, 300)
+  as_shipped()
   navigation.follow()
+  print(place())
+  open_gate()
+  vim.wait(20000, function() return place():find("only") ~= nil end, 5)
   print(place(), #notes)
 ')
-_assert_eq "navigation: a slow current directory is waited for when only it can have the file" \
-  "only-here.sh:1:0 0" "$result"
+_assert_eq "navigation: a slow current directory is waited for in the background when only it can have the file" \
+  "$(printf 'current.sh:1:0\nonly-here.sh:1:0 0')" "$result"
 
 result=$(PATH="$bin:$PATH" RG_LOG=rg-twice _nvim_lua "$shell_file$server$searches"'
   -- Both keys come before the first answer.
@@ -1396,8 +1427,270 @@ result=$(PATH="$bin:$PATH" RG_LOG=rg-direct _nvim_lua "$shell_file$server$search
   follow()
   -- The server is gone, so the next key searches at once. Another key ends that.
   vim.lsp.get_clients = function() return {} end
+  no_time_after(function() return #exits == 2 end)
   vim.keymap.set("n", "<F5>", navigation.follow)
   vim.api.nvim_feedkeys(vim.keycode("<F5>x"), "tx", false)
   print(running, #exits)
 ')
 _assert_eq "navigation: a key without a server stops the search of the key before" "0 2" "$result"
+
+# --- What is slow, without a server ------------------------------------------
+
+# shellcheck disable=SC2016 # Lua
+slow_search=$searches'
+-- Follow as users do, and return once the search runs: after the key, on a slow machine.
+local longest, waits
+local function follow_slow()
+  as_shipped()
+  local wait, before = vim.wait, #exits
+  longest, waits = 0, 0
+  vim.wait = function(ms, ...)
+    longest, waits = math.max(longest, ms), waits + 1
+    return wait(ms, ...)
+  end
+  navigation.follow()
+  vim.wait = wait
+  assert(vim.wait(20000, function() return #exits > before end, 5), "no search")
+end
+local function arrives(name)
+  return vim.wait(20000, function() return place():find(name) ~= nil end, 5)
+end
+'
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-free _nvim_lua "$shell_file$slow_search"'
+  follow_slow()
+  print(waits > 0 and longest < 100, place(), running)
+  exits[1](found())
+  arrives("target")
+  print(place(), #notes)
+')
+_assert_eq "navigation: a key is over before a slow search, and the jump comes with its answer" \
+  "$(printf 'true current.sh:1:0 1\ntarget.sh:3:0 0')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-typed _nvim_lua "$shell_file$slow_search"'
+  follow_slow()
+  -- Half of a command changes nothing yet.
+  vim.api.nvim_feedkeys("\"a", "tx", false)
+  print(running)
+  follow_slow()
+  vim.api.nvim_feedkeys("x", "tx", false)
+  exits[2](found())
+  vim.wait(50)
+  print(place(), vim.api.nvim_get_current_line())
+')
+_assert_eq "navigation: a later key ends a slow search, and does what it always does" \
+  "$(printf '0\ncurrent.sh:1:0 arget_fn')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-share _nvim_lua "$shell_file$searches"'
+  -- No answer here, and one in the libraries.
+  package.loaded["test_shell_policy"].search_paths_for = function()
+    return { project }, { "*.sh" }, project, function(done) done({ project }, {}) end
+  end
+  local wait, times = vim.wait, {}
+  vim.wait = function(ms, ...)
+    times[#times + 1] = ms
+    if #times == 2 then
+      vim.defer_fn(function() exits[1]({ code = 1, signal = 0, stdout = "" }) end, 20)
+    elseif #times == 3 then
+      -- From here on the time is over.
+      ms = 0
+    end
+    return wait(ms, ...)
+  end
+  navigation.follow()
+  vim.wait = wait
+  -- The file of the buffer, this folder, and the libraries.
+  print(#times, times[1] <= 20000, times[3] <= times[2] - 15, place(), running)
+  exits[2](found())
+  wait(20000, function() return place():find("target") ~= nil end, 5)
+  print(place())
+')
+_assert_eq "navigation: all searches of a key share the time that it may take" \
+  "$(printf '3 true true current.sh:1:0 2\ntarget.sh:3:0')" "$result"
+
+# `<F5>` and what is typed with it. The search runs when the time of the key is over, and has
+# its answer `ms` later, or none. Prints how long the key was given in the end.
+# shellcheck disable=SC2016 # Lua
+typed_ahead=$searches'
+local ready = require("nvim_workspace.core.ready")
+local wait, last = vim.wait, nil
+ready.quiet_ms = 40000
+-- Without `keys`, it is a click, and something else has typed already.
+local function press(keys, ms)
+  vim.wait = function(left, ...)
+    last = left
+    -- The time of the key, but only once the search runs.
+    if left <= 20000 and #exits > 0 then
+      if ms then
+        vim.defer_fn(function() exits[1](found()) end, ms)
+      end
+      return wait(0, ...)
+    end
+    return wait(left > 20000 and not ms and 0 or left, ...)
+  end
+  if keys then
+    vim.keymap.set("n", "<F5>", navigation.follow)
+    vim.api.nvim_feedkeys(vim.keycode("<F5>" .. keys), "tx", false)
+  else
+    navigation.goto_mouse({ winid = vim.fn.win_getid(), line = 1, column = 1 })
+  end
+  vim.wait = wait
+  return last > 20000 and "longer" or "no longer"
+end
+'
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-ahead _nvim_lua "$shell_file$typed_ahead"'
+  print(press("x", 50), place(), vim.api.nvim_get_current_line() == ("three"):sub(2))
+  vim.cmd("silent undo | buffer #")
+  print(vim.api.nvim_get_current_line())
+')
+_assert_eq "navigation: what is typed right after the key still waits for the place it leads to" \
+  "$(printf 'longer target.sh:3:0 true\ntarget_fn')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-special _nvim_lua "$shell_file$typed_ahead"'
+  print(press("<Down>x", 50), place(), vim.api.nvim_get_current_line() == ("four"):sub(2))
+')
+_assert_eq "navigation: so does a key without a character" \
+  "longer target.sh:4:0 true" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-ahead-slow _nvim_lua "$shell_file$typed_ahead"'
+  print(press("<Del>"), place(), running, vim.api.nvim_get_current_line())
+')
+_assert_eq "navigation: a key typed ahead never changes the file where the search began" \
+  "longer current.sh:1:0 0 target_fn" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-ctrl-c _nvim_lua "$shell_file$searches"'
+  local wait = vim.wait
+  vim.wait = function(...)
+    if #exits > 0 then
+      -- What it returns after Ctrl-C.
+      return false, -2
+    end
+    return wait(...)
+  end
+  navigation.follow()
+  vim.wait = wait
+  print(place(), running)
+')
+_assert_eq "navigation: Ctrl-C ends the search" "current.sh:1:0 0" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-release _nvim_lua "$shell_file$typed_ahead"'
+  -- The hand has moved a little.
+  vim.api.nvim_input("<C-LeftDrag><0,0><C-LeftRelease><0,0>")
+  print(press(), running)
+  exits[1](found())
+  wait(20000, function() return place():find("target") ~= nil end, 5)
+  print(place())
+')
+_assert_eq "navigation: letting go of the mouse button neither takes longer nor ends the search" \
+  "$(printf 'no longer 1\ntarget.sh:3:0')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-elsewhere _nvim_lua "$shell_file$searches"'
+  vim.o.hidden = true
+  local wait = vim.wait
+  vim.wait = function(...)
+    if #exits == 0 then
+      return wait(...)
+    end
+    exits[1](found())
+    local results = { wait(...) }
+    vim.cmd.edit(project .. "/src/other.sh")
+    return unpack(results)
+  end
+  navigation.follow()
+  vim.wait = wait
+  print(place())
+')
+_assert_eq "navigation: no jump when something else opens a file together with the answer" \
+  "other.sh:1:0" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-error _nvim_lua "$shell_file"'
+  local ready = require("nvim_workspace.core.ready")
+  -- The file has answered, so that only the search counts.
+  ready.wait_for_buffer()
+  ready.notice_ms, ready.limit_ms = 20, 40
+  local shown = 0
+  vim.api.nvim_echo = function() shown = shown + 1 end
+  package.loaded["test_shell_policy"].search_paths_for = function() error("broken policy") end
+  local ok, err = pcall(navigation.follow)
+  vim.wait(200)
+  print(ok, tostring(err):find("broken policy", 1, true) ~= nil, shown, #notes)
+')
+_assert_eq "navigation: an error at the start of a search is told, and leaves nothing behind" \
+  "false true 0 0" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-macro _nvim_lua "$shell_file$searches"'
+  as_shipped()
+  local ready = require("nvim_workspace.core.ready")
+  ready.wait_for_buffer()
+  -- The answer comes long after the time of a key.
+  local quiet, wait = ready.quiet_ms, ready.wait
+  local patient = 0
+  ready.wait = function(start, what)
+    patient = patient + 1
+    local wait_once = vim.wait
+    if what:find("Searching") then
+      vim.wait = function(ms, ...)
+        if ms == quiet then
+          exits[1](found())
+        end
+        return wait_once(ms, ...)
+      end
+    end
+    local results = { wait(start, what) }
+    vim.wait = wait_once
+    return unpack(results)
+  end
+  vim.keymap.set("n", "<F5>", navigation.follow)
+  vim.fn.setreg("q", vim.keycode("<F5>") .. "x")
+  vim.api.nvim_feedkeys("@q", "tx", false)
+  print(place(), patient, vim.api.nvim_get_current_line() == ("three"):sub(2))
+')
+_assert_eq "navigation: a macro waits for the place that its key leads to" \
+  "target.sh:3:0 1 true" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-tell _nvim_lua "$shell_file$slow_search"'
+  local ready = require("nvim_workspace.core.ready")
+  -- The file has answered, so that only the search counts.
+  ready.wait_for_buffer()
+  ready.notice_ms, ready.limit_ms = 300, 600
+  local shown = {}
+  vim.api.nvim_echo = function(chunks) shown[#shown + 1] = chunks[1][1] end
+  follow_slow()
+  vim.wait(20000, function() return #notes > 0 end, 5)
+  print(shown[#shown - 1], shown[#shown] == "", notes[1], running)
+  exits[1](found())
+  vim.wait(50)
+  print(place())
+')
+_assert_eq "navigation: a slow search is shown, and ends with a message" \
+  "$(printf 'Searching for the definition of target_fn ... true Searching for the definition of target_fn: no answer 0\ncurrent.sh:1:0')" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-command-line _nvim_lua "$shell_file$slow_search"'
+  local ready = require("nvim_workspace.core.ready")
+  ready.wait_for_buffer()
+  ready.notice_ms = 20
+  local shown, mode = {}, vim.fn.mode
+  vim.api.nvim_echo = function(chunks) shown[#shown + 1] = chunks[1][1] end
+  follow_slow()
+  vim.wait(20000, function() return #shown > 0 end, 5)
+  -- The user has begun a command, where the message was.
+  vim.fn.mode = function(full) return full and mode(full) or "c" end
+  exits[1](found())
+  arrives("target")
+  print(#shown, shown[1], place())
+')
+_assert_eq "navigation: the end of a search does not clear a command line" \
+  "1 Searching for the definition of target_fn ... target.sh:3:0" "$result"
+
+result=$(PATH="$bin:$PATH" RG_LOG=rg-tell-later _nvim_lua "$shell_file$server$searches"'
+  local ready = require("nvim_workspace.core.ready")
+  ready.wait_for_buffer()
+  ready.notice_ms, ready.limit_ms = 300, 600
+  navigation.follow()
+  vim.wait(20000, function() return #notes > 0 end, 5)
+  print(#exits, notes[1], running)
+  vim.lsp.get_clients = function() return {} end
+')
+_assert_eq "navigation: a slow search after the language server ends with a message, too" \
+  "1 Searching for the definition of target_fn: no answer 0" "$result"

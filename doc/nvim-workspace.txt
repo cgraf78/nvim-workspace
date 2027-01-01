@@ -424,9 +424,16 @@ follow() ~
   coming, the first place of the word in the file is the last try, as with
   Neovim's own |gd|. It leaves the last search pattern as it was.
 
-  Any key ends a search that takes long, and does nothing else. A repository that
-  `large_root_detector` calls large is not searched: the registered grep sources
-  are asked for the definition of a shell function.
+  A search or a file that takes long is waited for in the same way, so `goto` can
+  return before the jump. It waits itself for less than a tenth of a second, or
+  a little longer if more keys are typed already. Without an answer, those are
+  dropped and the search ends. While a macro runs, `goto` waits for a search or a
+  file until the jump, but after 0.15 seconds the next keys of the macro end that
+  and are dropped. A language server and what follows its answer are never waited
+  for like this.
+
+  A repository that `large_root_detector` calls large is not searched: the
+  registered grep sources are asked for the definition of a shell function.
 
 goto_mouse({pos}) ~
   Move to a clicked buffer position and then run `follow()`. This is intended for

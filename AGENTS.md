@@ -36,8 +36,9 @@ callbacks.
   `expand(path)` also touch the file.
 - Keys, sessions, the explorer, and `root_dir()` look at files with plain calls. Ask
   `core/ready.lua` first: `wait_for()` inside a key press, which any key ends, and
-  `ask()` everywhere else. Name only the files that the key needs, and leave out what
-  has not answered. Quitting waits only while answers come in.
+  `ask()` everywhere else. Following a definition waits only `key_press_ms` inside the
+  key press and goes on with `ask()`. Name only the files that the key needs, and leave
+  out what has not answered. Quitting waits only while answers come in.
 - A program that can take long runs with a callback. Host detectors can do so through
   `opts.callback` in `workspace.in_background()`.
 

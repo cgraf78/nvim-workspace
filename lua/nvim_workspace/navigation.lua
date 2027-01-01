@@ -967,10 +967,12 @@ local function files_to_look_at(bufnr, guess)
   return needed, optional
 end
 
--- Two ways to go on after something slow: `start(done)`, then `finish(answer)`.
+-- Ways to go on after something slow: `start(done)`, then `finish(answer)`. See
+-- in_key_press() and in_background().
 --
--- Inside a key press, wait there. Keys typed meanwhile must not reach the file.
-local function in_key_press(start, what, finish)
+-- A macro is not typed by someone who waits, and its next keys are meant for the place
+-- where this one leads. They end the wait only after `ready.quiet_ms`.
+local function in_macro(start, what, finish)
   local same, answer = require("nvim_workspace.core.ready").wait(start, what)
   if same then
     finish(answer)
@@ -981,15 +983,14 @@ end
 -- that have answered.
 local function look(continue, paths, optional, finish)
   local ready = require("nvim_workspace.core.ready")
-  if continue == in_key_press then
-    local answered = ready.wait_for(paths, optional)
-    if answered then
-      finish(answered)
-    end
+  local answered = ready.known(paths, optional)
+  if answered then
+    finish(answered)
     return
   end
   continue(function(done)
-    return ready.ask(paths, done, nil, optional)
+    -- The wait ends first, and says so.
+    return ready.ask(paths, done, ready.limit_ms + 1000, optional)
   end, "Looking at the file", finish)
 end
 
@@ -1068,8 +1069,45 @@ end
 
 local typed_keys = vim.api.nvim_create_namespace("nvim_workspace_navigation")
 
--- What takes longer than a key press may. Let the user go on, and stop when they do.
-local function in_background(win, bufnr)
+-- Say after a moment that `what` is still going on, and call `give_up` when it takes too
+-- long. Returns a function that ends this.
+local function tell(what, give_up)
+  local ready = require("nvim_workspace.core.ready")
+  local noticed, timer = false, assert(uv.new_timer())
+  local function close()
+    if timer:is_closing() then
+      return
+    end
+    timer:close()
+    -- A command line is where the message was, and has replaced it.
+    if noticed and vim.fn.mode() ~= "c" then
+      vim.api.nvim_echo({ { "" } }, false, {})
+    end
+  end
+  timer:start(
+    ready.notice_ms,
+    ready.limit_ms - ready.notice_ms,
+    vim.schedule_wrap(function()
+      if timer:is_closing() then
+        return
+      end
+      if noticed then
+        give_up()
+        vim.notify(what .. ": no answer", vim.log.levels.WARN, { title = "Workspace" })
+        return
+      end
+      noticed = true
+      vim.api.nvim_echo({ { what .. " ..." } }, false, {})
+      vim.cmd.redraw()
+    end)
+  )
+  return close
+end
+
+-- What takes longer than a key press may. Let the user go on, and stop when they do. With
+-- `telling`, messages say what takes long. Also returns a function that says whether the
+-- user is still where they were.
+local function in_background(win, bufnr, telling)
   local cursor = vim.api.nvim_win_get_cursor(win)
   local tick, mode = vim.api.nvim_buf_get_changedtick(bufnr), vim.fn.mode(1)
   local function still_there()
@@ -1081,12 +1119,14 @@ local function in_background(win, bufnr)
       and vim.deep_equal(vim.api.nvim_win_get_cursor(win), cursor)
   end
 
-  return function(start, _, finish)
+  return function(start, what, finish)
     stop_background()
     local group = vim.api.nvim_create_augroup("nvim_workspace_navigation", { clear = true })
     local stop, stopped
+    local told = function() end
     local function finished()
       stopped = true
+      told()
       stop_background = function() end
       vim.on_key(nil, typed_keys)
       pcall(vim.api.nvim_del_augroup_by_id, group)
@@ -1128,13 +1168,18 @@ local function in_background(win, bufnr)
       end,
     })
     -- Half of a command changes nothing yet, and its other half must not reach another file.
-    -- Before 0.11, Neovim does not tell what was typed.
+    -- Neovim 0.9 does not tell what was typed.
     vim.on_key(function(_, typed)
       if is_key(typed) then
         stop_background()
       end
     end, typed_keys)
-    stop = start(function(...)
+    if telling then
+      told = tell(what, function()
+        stop_background()
+      end)
+    end
+    local ok, result = pcall(start, function(...)
       if stopped then
         return
       end
@@ -1143,9 +1188,76 @@ local function in_background(win, bufnr)
         finish(...)
       end
     end)
+    if not ok and not stopped then
+      stop_background()
+    end
+    assert(ok, result)
+    stop = result
     -- It has ended within start().
     if stopped then
       stop = nil
+    end
+  end,
+    still_there
+end
+
+local function clock_ms()
+  return uv.hrtime() / 1e6
+end
+
+-- Inside a key press, wait there for a moment, so that what is typed right after the key
+-- goes where the key leads. All steps of one key share that moment. What is not done then
+-- goes on in the background, and the editor is free. `clicked` means the mouse, not a key.
+local function in_key_press(win, bufnr, clicked)
+  if vim.fn.reg_executing() ~= "" then
+    return in_macro
+  end
+  local later, still_there = in_background(win, bufnr, true)
+  local ready = require("nvim_workspace.core.ready")
+  local begun, free = clock_ms(), false
+
+  return function(start, what, finish)
+    if free then
+      later(start, what, finish)
+      return
+    end
+    local waiting, answer = true, nil
+    later(start, what, function(...)
+      if waiting then
+        answer = { ... }
+      else
+        finish(...)
+      end
+    end)
+    local function wait_until(ms)
+      local left = math.max(0, math.floor(begun + ms - clock_ms()))
+      local _, why = vim.wait(left, function()
+        return answer ~= nil
+      end, 1)
+      return why == -2
+    end
+    local stopped = wait_until(ready.key_press_ms)
+    if not answer and not stopped then
+      -- What is typed by now is meant for the place where this key leads, not for this file.
+      -- It gets a little more time, and is used up without an answer. After a click it is
+      -- mostly the button going up, which changes nothing.
+      if not clicked and vim.fn.getchar(1) ~= 0 then
+        stopped = wait_until(ready.quiet_ms)
+      end
+      stopped = stopped or not answer and ready.interrupted()
+    end
+    if stopped and not answer then
+      stop_background()
+      return
+    end
+    waiting = false
+    if answer then
+      -- Something else can have happened together with the answer.
+      if still_there() then
+        finish(unpack(answer))
+      end
+    else
+      free = true
     end
   end
 end
@@ -1164,15 +1276,14 @@ local function goto_in_file()
   return true
 end
 
--- `goto` is a Lua keyword in newer parsers. Keep the public key stable while
--- using bracket syntax so the module works across Neovim/Lua builds.
-M["goto"] = function()
+local function follow(clicked)
   local win, bufnr = vim.api.nvim_get_current_win(), vim.api.nvim_get_current_buf()
   local path_first = config().path_first_filetypes[vim.bo[bufnr].filetype] == true
   local searched, too_large, ambiguous = false, false, false
   local elsewhere
   local variable = shell_filetype(bufnr) and on_variable(bufnr)
   stop_background()
+  local in_key = in_key_press(win, bufnr, clicked)
 
   if vim.bo[bufnr].buftype == "quickfix" then
     -- What Enter does there.
@@ -1372,11 +1483,11 @@ M["goto"] = function()
 
   local function ask_server()
     if #definition_clients(bufnr) == 0 then
-      fallback(in_key_press)
+      fallback(in_key)
       return
     end
     ask(false, function()
-      fallback(in_background(win, bufnr))
+      fallback((in_background(win, bufnr, true)))
     end)
   end
 
@@ -1397,8 +1508,8 @@ M["goto"] = function()
       ask_server()
       return
     end
-    shell_definition(in_key_press, function()
-      named_definition(in_key_press, ask_server)
+    shell_definition(in_key, function()
+      named_definition(in_key, ask_server)
     end)
   end
 
@@ -1406,12 +1517,18 @@ M["goto"] = function()
   -- uneven. Other source buffers should let LSP own ambiguous tokens first,
   -- because language servers understand generated files and include paths.
   if path_first then
-    go_to_file(in_key_press, bufnr, definition)
+    go_to_file(in_key, bufnr, definition)
   elseif shell_filetype(bufnr) then
-    look(in_key_press, files_to_look_at(bufnr), nil, definition)
+    look(in_key, files_to_look_at(bufnr), nil, definition)
   else
     ask_server()
   end
+end
+
+-- `goto` is a Lua keyword in newer parsers. Keep the public key stable while
+-- using bracket syntax so the module works across Neovim/Lua builds.
+M["goto"] = function()
+  follow(false)
 end
 
 -- Prefer this alias in host configs. It avoids Lua keyword syntax friction while
@@ -1473,7 +1590,7 @@ function M.goto_mouse(pos)
     return false
   end
 
-  M.follow()
+  follow(true)
   return true
 end
 
