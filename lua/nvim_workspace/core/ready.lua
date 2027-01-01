@@ -18,6 +18,10 @@ local optional_ms = 100
 local quiet_ms = 150
 local notice_ms = 500
 local limit_ms = 20000
+M.quiet_ms, M.notice_ms, M.limit_ms = quiet_ms, notice_ms, limit_ms
+-- How long following a definition holds the key for all its steps together. With what
+-- Neovim needs for the key itself, this stays below the 100 ms that a person notices.
+M.key_press_ms = 80
 -- `getchar()` never runs dry while `:normal` or a macro feeds it.
 local max_keys = 200
 -- Several questions about the same files belong to one key press. What has just answered
@@ -118,7 +122,7 @@ end
 -- Whether a key or a click is waiting. It is used up: whoever types while nothing
 -- happens wants to stop this, and does not mean the text of the file. Letting go of
 -- the mouse button belongs to the click that is being handled.
-local function interrupted()
+function M.interrupted()
   local found = false
   for _ = 1, max_keys do
     if vim.fn.getchar(1) == 0 then
@@ -162,7 +166,7 @@ function M.wait(start, what)
     if state.done then
       break
     end
-    if why == -2 or waited >= quiet_ms and interrupted() or waited >= limit_ms then
+    if why == -2 or waited >= quiet_ms and M.interrupted() or waited >= limit_ms then
       state.cancelled = true
       if waited >= limit_ms then
         vim.notify(what .. ": no answer", vim.log.levels.WARN, { title = "Workspace" })
@@ -191,9 +195,8 @@ function M.wait(start, what)
   return same, state.answer
 end
 
---- `wait()` for `paths`, and hardly for those in `optional`. Returns the set of those
---- that have answered, or nil if the user gave up.
-function M.wait_for(paths, optional)
+--- The set of `paths` and `optional`, if all of them answered a moment ago, or nil.
+function M.known(paths, optional)
   local answered, all_fresh = {}, not workspace.home_links_wanted()
   for _, list in ipairs({ paths, optional or {} }) do
     for _, path in ipairs(list) do
@@ -204,7 +207,14 @@ function M.wait_for(paths, optional)
       end
     end
   end
-  if all_fresh then
+  return all_fresh and answered or nil
+end
+
+--- `wait()` for `paths`, and hardly for those in `optional`. Returns the set of those
+--- that have answered, or nil if the user gave up.
+function M.wait_for(paths, optional)
+  local answered = M.known(paths, optional)
+  if answered then
     return answered
   end
   last_answer = {}

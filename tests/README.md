@@ -13,6 +13,9 @@ one plugin area with shell-driven Neovim/Lua fixtures.
 - `waiting-test` covers keys that come before the answer of a language server, with one
   case for each way in which the wait can end.
 
+`navigation-test` and `waiting-test` give a key 20 seconds instead of 80 ms, so that a slow
+machine gets the same results. Cases about what is slower than a key call `as_shipped()`.
+
 Keep tests independent of the developer's real Neovim config. Use explicit
 runtime paths, temporary workspaces, and fixture repositories when a case needs
 project state.

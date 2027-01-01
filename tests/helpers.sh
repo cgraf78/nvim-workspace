@@ -109,7 +109,8 @@ local function print(...)
   io.stdout:flush()
 end
 LUA
-    printf '%s\n' "$1"
+    # A suite can set Lua that runs before each of its snippets.
+    printf '%s\n' "${LUA_FIRST:-}" "$1"
   } >"$fixture" || return
 
   # Some distro legs predate `nvim -l`. A regular :lua startup error can be
